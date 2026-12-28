@@ -29,9 +29,11 @@
   const roomTopic = (id) => NS + '/room/' + id;
 
   const HELLO_MS = 1000;
-  const STATE_MS = 200;
+  const STATE_MS = 300;
   const HB_MS = 2000;
-  const SILENCE_MS = 9000;
+  const SILENCE_MS = 45000;   // окончательно считаем соперника ушедшим
+  const AWAY_SILENCE_MS = 180000; // если соперник честно свернул вкладку — ждём дольше
+  const SILENCE_WARN_MS = 15000; // сначала просто предупреждаем
   const PAIR_DELAY = 700;
 
   const rid = (n = 10) => {
@@ -77,6 +79,7 @@
     let scores = { mine: 0, opp: 0 };
     let lines = { mine: 0, opp: 0 };
     let finalOpp = null;
+    let oppAway = false;
     const seenMid = new Set();
     const rematchVotes = new Set();
     const recentHellos = new Map();
@@ -349,6 +352,13 @@
           lines: m.lines,
           level: m.level,
         });
+      } else if (m.t === 'away') {
+        oppAway = true;
+        fire('warn', { text: 'Соперник свернул вкладку — он не может играть, но матч продолжается.' });
+      } else if (m.t === 'back') {
+        oppAway = false;
+        silenceWarned = false;
+        fire('connect', {});
       } else if (m.t === 'hb') {
         if (inMatch && !ended && !m.board) { /* просто живость */ }
       } else if (m.t === 'topout') {
@@ -381,6 +391,8 @@
       ended = false;
       inMatch = true;
       finalOpp = null;
+      oppAway = false;
+      silenceWarned = false;
       rematchVotes.clear();
       scores = { mine: 0, opp: 0 };
       lines = { mine: 0, opp: 0 };
@@ -405,9 +417,20 @@
     }
     let timeEndTimer = null;
 
+    let silenceWarned = false;
     function checkSilence() {
       if (!inMatch || ended) return;
-      if (Date.now() - lastSeen > SILENCE_MS) endMatch(myId, 'disconnect');
+      const silent = Date.now() - lastSeen;
+      if (oppAway && silent < AWAY_SILENCE_MS) return; // соперник свернул вкладку — не штрафуем
+      if (silent > SILENCE_MS) {
+        endMatch(myId, 'disconnect');
+      } else if (silent > SILENCE_WARN_MS && !silenceWarned) {
+        silenceWarned = true;
+        fire('warn', { text: 'Соперник не отвечает — возможно, у него свернута вкладка. Ждём ещё немного…' });
+      } else if (silent < SILENCE_WARN_MS && silenceWarned) {
+        silenceWarned = false;
+        fire('connect', {});
+      }
     }
 
     function finishByTime() {
@@ -516,6 +539,16 @@
           resetRoom();
           break;
       }
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (!inMatch || ended) return;
+        publishCtrl({ t: document.visibilityState === 'hidden' ? 'away' : 'back' });
+      });
+      window.addEventListener('pagehide', () => {
+        if (roomId) publishCtrl({ t: 'bye' });
+      });
     }
 
     setInterval(() => { if (searching) updateOnlineCount(); }, 2500);

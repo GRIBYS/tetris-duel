@@ -784,19 +784,6 @@
       drawBoard(oppCtx, state.oppBoard, state.oppBlock, state.oppPiece);
     }
 
-    // отправка состояния
-    if (state.mode === 'online' && g && Date.now() - state.lastSend > 110) {
-      state.lastSend = Date.now();
-      const active = g.pieceMatrix ? { matrix: g.pieceMatrix, x: g.pieceX, y: g.pieceY } : null;
-      socket.emit('gameState', {
-        board: encodeBoard(g.board),
-        piece: active,
-        score: g.score,
-        lines: g.lines,
-        level: g.level,
-      });
-    }
-
     updateHUD();
 
     // таймер
@@ -900,6 +887,7 @@
     state.lastTs = 0;
     state.running = true;
     state.rafId = requestAnimationFrame(loop);
+    startNetPump();
     Sound.init();
   }
 
@@ -907,6 +895,32 @@
     if (state.rafId) cancelAnimationFrame(state.rafId);
     state.rafId = null;
     state.running = false;
+    stopNetPump();
+  }
+
+  // Отправка состояния сопернику идёт по таймеру, а не из requestAnimationFrame:
+  // иначе при сворачивании вкладки обмен прекращается и соперник «отключается».
+  function startNetPump() {
+    stopNetPump();
+    state.netPump = setInterval(sendMyState, 250);
+  }
+
+  function stopNetPump() {
+    if (state.netPump) clearInterval(state.netPump);
+    state.netPump = null;
+  }
+
+  function sendMyState() {
+    const g = state.myGame;
+    if (!g || !state.running || state.mode !== 'online') return;
+    const active = g.pieceMatrix ? { matrix: g.pieceMatrix, x: g.pieceX, y: g.pieceY } : null;
+    socket.emit('gameState', {
+      board: encodeBoard(g.board),
+      piece: active,
+      score: g.score,
+      lines: g.lines,
+      level: g.level,
+    });
   }
 
   /* ---------------- Завершение матча ---------------- */
@@ -1045,6 +1059,10 @@
       state.pendingRoom = null;
       socket.emit(pr.type === 'host' ? 'hostCode' : 'joinCode', { code: pr.code, name: pr.name || state.myName });
     }
+  });
+
+  socket.on('warn', (data) => {
+    if (data && data.text) setBanner(data.text);
   });
 
   socket.on('netStatus', (data) => {
@@ -1268,6 +1286,12 @@
     Sound.enabled = !Sound.enabled;
     els.soundBtn.textContent = Sound.enabled ? '🔊' : '🔇';
     if (Sound.enabled) Sound.init();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.running && state.mode === 'online') {
+      sendMyState();
+    }
   });
 
   /* ---------------- Клавиатура ---------------- */
