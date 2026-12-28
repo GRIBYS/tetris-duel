@@ -1419,6 +1419,39 @@
     });
   })();
 
+  /* ---------------- Панель диагностики ---------------- */
+  (function initDiag() {
+    const panel = $('diagPanel');
+    const ver = $('appVersion');
+    if (!panel || !ver) return;
+    let timer = null;
+    function render() {
+      const st = socket.getStats ? socket.getStats() : null;
+      const g = state.myGame;
+      const lines = [
+        'сборка: ' + ver.textContent,
+        'транспорт: ' + (socket.transport || 'none'),
+        'я: ' + String(socket.id || '—').slice(0, 10),
+        'комната: ' + (state.roomId || '—'),
+        'режим: ' + (state.mode || '—') + (state.running ? ' (идёт матч)' : ''),
+      ];
+      if (st) {
+        lines.push('каналов связи: ' + st.brokers);
+        lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
+        lines.push('последнее сообщение: ' + (st.lastRecvAge < 0 ? '—' : st.lastRecvAge + ' мс назад'));
+      }
+      if (state.mode === 'online') {
+        lines.push('мои очки: ' + (g ? g.score : 0) + ' · соперник: ' + (state.oppScore || 0));
+      }
+      panel.textContent = lines.join('\n');
+    }
+    ver.addEventListener('click', () => {
+      panel.hidden = !panel.hidden;
+      if (panel.hidden) { clearInterval(timer); timer = null; }
+      else { render(); timer = setInterval(render, 500); }
+    });
+  })();
+
   /* ---------------- Инициализация ---------------- */
   function init() {
     try {

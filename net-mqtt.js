@@ -1,12 +1,21 @@
 /* ============================================================
-   MQTT-транспорт для Tetris Duel 1v1
-   Позволяет играть онлайн БЕЗ собственного сервера: сайт можно
-   держать на любом статическом хостинге (GitHub Pages и т.п.),
-   а игроки находят друг друга через публичный MQTT-брокер.
-   Протокол полностью совместим с интерфейсом socket.io-версии:
+   MQTT-транспорт для Tetris Duel 1v1 (v2, мульти-брокер)
+   Работает без собственного сервера: сайт можно держать на любом
+   статическом хостинге, а игроки находят друг друга через публичные
+   MQTT-брокеры.
+
+   Ключевая идея: клиент одновременно подключён КО ВСЕМ брокерам,
+   подписан на нужные топики везде и публикует сообщения во все сразу.
+   Дубли отсекаются по полю mid. Если один брокер упал/заблокирован —
+   связь продолжается через остальные, и соперники не разъезжаются
+   по разным серверам.
+
+   Интерфейс совместим с socket.io-версией:
    on('waiting'|'matchFound'|'gameStart'|'opponentState'|'gameOver'
-      |'rematchVote'|'connect'|'connect_error'|'onlineCount'),
-   emit('findMatch'|'cancelQueue'|'gameState'|'topOut'|'rematch'|'leaveRoom')
+      |'rematchVote'|'connect'|'connect_error'|'onlineCount'
+      |'netStatus'|'brokerInfo'|'warn'|'queueSize'|'codeWaiting'|'codeError')
+   emit('findMatch'|'cancelQueue'|'gameState'|'topOut'|'rematch'|'leaveRoom'
+        |'hostCode'|'joinCode')
    ============================================================ */
 (() => {
   'use strict';
@@ -15,26 +24,24 @@
     return;
   }
 
-  // Порядок важен: первым идёт брокер на стандартном порту 443 —
-  // такие соединения почти никогда не блокируются провайдерами и фаерволами.
   const BROKERS = [
     { label: 'shiftr :443', url: 'wss://public.cloud.shiftr.io', opts: { username: 'public', password: 'public' } },
     { label: 'eclipse :443', url: 'wss://mqtt.eclipseprojects.io:443/mqtt', opts: {} },
     { label: 'HiveMQ :8884', url: 'wss://broker.hivemq.com:8884/mqtt', opts: {} },
     { label: 'EMQX :8084', url: 'wss://broker.emqx.io:8084/mqtt', opts: {} },
   ];
-  const BROKER_KEY = 'tetrisDuelBroker';
+
   const NS = 'tetrisduel/v1';
   const QUEUE = NS + '/queue';
   const roomTopic = (id) => NS + '/room/' + id;
 
-  const HELLO_MS = 1000;
-  const STATE_MS = 350;
-  const HB_MS = 4000;
-  const SILENCE_MS = 45000;   // окончательно считаем соперника ушедшим
-  const AWAY_SILENCE_MS = 180000; // если соперник честно свернул вкладку — ждём дольше
-  const SILENCE_WARN_MS = 15000; // сначала просто предупреждаем
-  const PAIR_DELAY = 700;
+  const HELLO_MS = 1200;
+  const STATE_MS = 400;
+  const HB_MS = 5000;
+  const SILENCE_WARN_MS = 15000;
+  const SILENCE_MS = 45000;
+  const AWAY_SILENCE_MS = 180000;
+  const PAIR_DELAY = 900;
 
   const rid = (n = 10) => {
     const abc = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -53,17 +60,13 @@
       connected: false,
       on(ev, cb) { (listeners[ev] || (listeners[ev] = [])).push(cb); return net; },
       emit(ev, data) { handleEmit(ev, data || {}); },
-      connect() { openBroker(); },
-      close() { try { client && client.end(true); } catch (e) {} },
+      connect() { /* подключение идёт автоматически и бесконечно */ },
+      close() { conns.forEach((c) => { try { c.client.end(true); } catch (e) {} }); },
     };
 
     function fire(ev, data) { (listeners[ev] || []).forEach((cb) => { try { cb(data); } catch (e) { console.error(e); } }); }
 
-    let client = null;
-    let brokerIdx = savedBrokerIdx();
-    let everConnected = false;
-
-    // состояние
+    /* ---------------- состояние ---------------- */
     let myName = 'Игрок';
     let searching = false;
     let searchStart = 0;
@@ -80,236 +83,167 @@
     let lines = { mine: 0, opp: 0 };
     let finalOpp = null;
     let oppAway = false;
+    let silenceWarned = false;
+    let lastStateSent = 0;
+    let pendingStart = null;
+    let timeEndTimer = null;
+    let hbTimer = null, silenceTimer = null, helloTimer = null;
+
     const seenMid = new Set();
     const rematchVotes = new Set();
     const recentHellos = new Map();
 
-    let helloTimer = null, hbTimer = null, silenceTimer = null, lastStateSent = 0;
-    let pendingStart = null;
+    /* ---------------- подключение ко всем брокерам ---------------- */
+    const conns = BROKERS.map((b, i) => ({ idx: i, broker: b, client: null, connected: false }));
+    const desiredTopics = new Map(); // topic -> qos
 
-    /* ---------------- подключение с перебором брокеров ---------------- */
-    let statusText = '';
-    let attempt = 0;
-    let dropCount = 0;
-    let connectTimer = null;
-    let downTimer = null;
-    let pinnedBrokerIdx = 0; // брокер, на котором создана/найдена комната
-
-    function setStatus(text) {
-      if (statusText === text) return;
-      statusText = text;
-      fire('netStatus', { text });
+    function connectAll() {
+      conns.forEach((c) => connectOne(c));
     }
 
-    function savedBrokerIdx() {
+    function connectOne(conn) {
+      const b = conn.broker;
+      let client;
       try {
-        const v = parseInt(localStorage.getItem(BROKER_KEY) || '0', 10);
-        return Number.isFinite(v) ? v : 0;
-      } catch (e) { return 0; }
-    }
-
-    function rememberBroker(idx) {
-      try { localStorage.setItem(BROKER_KEY, String(idx)); } catch (e) {}
-    }
-
-    function openBroker() {
-      if (client) { try { client.end(true); } catch (e) {} client = null; }
-      const idx = brokerIdx % BROKERS.length;
-      const b = BROKERS[idx];
-      setStatus('Подключаемся к брокеру ' + b.label + '…');
-
-      let c;
-      try {
-        c = mqtt.connect(b.url, Object.assign({
-          clientId: 'td_' + myId,
+        client = mqtt.connect(b.url, Object.assign({
+          clientId: 'td_' + myId + '_' + conn.idx,
           keepalive: 45,
           clean: true,
-          reconnectPeriod: 0,      // переподключением управляем сами
+          reconnectPeriod: 4000,
           connectTimeout: 8000,
           protocolVersion: 4,
         }, b.opts));
       } catch (e) {
-        console.warn('MQTT: не удалось создать клиент', e);
-        scheduleFailover();
+        console.warn('MQTT: не удалось создать клиент для ' + b.label, e);
         return;
       }
-      client = c;
+      conn.client = client;
 
-      clearTimeout(connectTimer);
-      connectTimer = setTimeout(() => {
-        if (!c.connected) {
-          console.warn('MQTT: таймаут подключения к ' + b.label);
-          try { c.end(true); } catch (e) {}
-          scheduleFailover();
-        }
-      }, 9000);
-
-      c.on('connect', () => {
-        clearTimeout(connectTimer);
-        clearTimeout(downTimer);
-        net.connected = true;
-        everConnected = true;
-        dropCount = 0;
-        rememberBroker(idx);
-        setStatus('Брокер ' + b.label + ' — подключено');
-        fire('brokerInfo', { label: b.label });
-        fire('connect', {});
-        if (roomId) c.subscribe(roomTopic(roomId), { qos: 1 });
-        if (searching) c.subscribe(QUEUE, { qos: 0 });
-        if (inMatch && !ended) {
-          publishCtrl({ t: 'hb' });
-          lastSeen = Date.now();
-        }
+      client.on('connect', () => {
+        conn.connected = true;
+        updateStatus();
+        // после (пере)подключения заново подписываемся на всё нужное
+        desiredTopics.forEach((qos, topic) => client.subscribe(topic, { qos }));
+        if (inMatch && !ended) publishOne(conn, { t: 'hb' });
       });
 
-      c.on('message', (topic, payload) => {
+      client.on('message', (topic, payload) => {
         let m;
         try { m = JSON.parse(payload.toString()); } catch (e) { return; }
         if (m && m.mid) {
-          if (seenMid.has(m.mid)) return;
+          if (seenMid.has(m.mid)) return;          // дубль с другого брокера
           seenMid.add(m.mid);
-          if (seenMid.size > 400) seenMid.clear();
+          if (seenMid.size > 600) seenMid.clear();
         }
+        net.stats.recv++;
+        net.stats.lastRecvAt = Date.now();
         if (topic === QUEUE) onQueueMessage(m);
         else if (roomId && topic === roomTopic(roomId)) onRoomMessage(m);
       });
 
-      c.on('error', (err) => {
-        console.warn('MQTT error (' + b.label + '):', err && err.message);
-        if (!c.connected) {
-          clearTimeout(connectTimer);
-          try { c.end(true); } catch (e) {}
-          scheduleFailover();
+      client.on('close', () => {
+        if (conn.connected) {
+          conn.connected = false;
+          updateStatus();
         }
       });
 
-      c.on('close', () => {
-        if (!net.connected) return;
-        net.connected = false;
-        dropCount++;
-        setStatus('Связь с брокером ' + b.label + ' потеряна, переподключаемся…');
-        clearTimeout(downTimer);
-        downTimer = setTimeout(() => { if (!net.connected) fire('connect_error', {}); }, 2500);
-
-        if (roomId) {
-          // ВАЖНО: пока идёт матч, брокер не меняем — иначе соперник останется
-          // на прежнем брокере и связь пропадёт навсегда. Просто переподключаемся.
-          brokerIdx = pinnedBrokerIdx;
-          const delay = Math.min(600 * dropCount, 4000);
-          setTimeout(openBroker, delay);
-        } else if (dropCount <= 1) {
-          brokerIdx = idx;                 // при поиске — сначала тот же
-          setTimeout(openBroker, 700);
-        } else {
-          brokerIdx = idx + 1;             // затем пробуем другой
-          scheduleFailover();
-        }
+      client.on('error', (err) => {
+        console.warn('MQTT ' + b.label + ':', err && err.message);
       });
     }
 
-    function scheduleFailover() {
-      attempt++;
-      if (roomId) {
-        // внутри комнаты брокер фиксирован
-        brokerIdx = pinnedBrokerIdx;
-        setStatus('Переподключаемся к брокеру…');
-        setTimeout(openBroker, Math.min(700 * attempt, 5000));
-        return;
+    function updateStatus() {
+      const alive = conns.filter((c) => c.connected);
+      net.connected = alive.length > 0;
+      const label = alive.length
+        ? alive.map((c) => c.broker.label).join(', ')
+        : BROKERS[0].label;
+      fire('netStatus', {
+        text: alive.length
+          ? 'Связь установлена (' + alive.length + ' канал' + (alive.length === 1 ? '' : alive.length < 5 ? 'а' : 'ов') + ')'
+          : 'Подключаемся к брокерам…',
+      });
+      fire('brokerInfo', { label: alive.length ? alive.length + ' кан.' : 'нет связи' });
+      if (alive.length && !wasConnected) {
+        wasConnected = true;
+        fire('connect', {});
+      } else if (!alive.length && wasConnected) {
+        wasConnected = false;
+        fire('connect_error', {});
       }
-      brokerIdx = brokerIdx + 1;
-      const delay = Math.min(600 + attempt * 400, 5000);
-      setStatus('Брокер недоступен, пробуем другой (' + BROKERS[brokerIdx % BROKERS.length].label + ')…');
-      setTimeout(openBroker, delay);
+    }
+    let wasConnected = false;
+
+    function subscribeTopic(topic, qos) {
+      desiredTopics.set(topic, qos);
+      conns.forEach((c) => { if (c.connected) c.client.subscribe(topic, { qos }); });
+    }
+    function unsubscribeTopic(topic) {
+      desiredTopics.delete(topic);
+      conns.forEach((c) => { if (c.connected) c.client.unsubscribe(topic); });
     }
 
-    function publish(obj, topic) {
-      if (!client || !client.connected) return;
-      const payload = JSON.stringify(Object.assign({ id: myId, mid: rid(8), ts: Date.now() }, obj));
-      client.publish(topic || roomTopic(roomId), payload, { qos: 0 });
+    net.stats = { sent: 0, recv: 0, lastRecvAt: 0 };
+    function stats() {
+      return {
+        sent: net.stats.sent,
+        recv: net.stats.recv,
+        lastRecvAge: net.stats.lastRecvAt ? Date.now() - net.stats.lastRecvAt : -1,
+        brokers: conns.filter((c) => c.connected).length,
+        room: roomId,
+      };
     }
-    function publishCtrl(obj) {
-      if (!client || !client.connected) return;
-      const payload = JSON.stringify(Object.assign({ id: myId, mid: rid(8), ts: Date.now() }, obj));
-      client.publish(roomTopic(roomId), payload, { qos: 1 });
+    net.getStats = stats;
+
+    function payloadFor(obj) {
+      return JSON.stringify(Object.assign({ id: myId, mid: rid(8), ts: Date.now() }, obj));
     }
+    function publishOne(conn, obj, topic, qos) {
+      if (!conn.connected) return;
+      net.stats.sent++;
+      conn.client.publish(topic || roomTopic(roomId), payloadFor(obj), { qos: qos || 0 });
+    }
+    // публикуем во все брокеры сразу
+    function publish(obj, topic, qos) {
+      conns.forEach((c) => publishOne(c, obj, topic, qos));
+    }
+    function publishCtrl(obj) { publish(obj, roomTopic(roomId), 1); }
 
     /* ---------------- очередь / поиск ---------------- */
     function startSearch(name) {
       myName = name || myName;
-      if (!net.connected) { openBroker(); }
       searching = true;
       invited = false;
       searchStart = Date.now();
-      if (client && client.connected) client.subscribe(QUEUE, { qos: 0 });
+      subscribeTopic(QUEUE, 0);
       fire('waiting', {});
       clearInterval(helloTimer);
-      const hello = () => publish({ t: 'hello', name: myName }, QUEUE);
+      const hello = () => publish({ t: 'hello', name: myName }, QUEUE, 0);
       hello();
       helloTimer = setInterval(hello, HELLO_MS);
-      updateOnlineCount();
     }
 
     function stopSearch() {
       searching = false;
       clearInterval(helloTimer);
       helloTimer = null;
+      if (!roomId) unsubscribeTopic(QUEUE);
     }
 
-    function updateOnlineCount() {
-      const now = Date.now();
-      for (const [id, ts] of recentHellos) if (now - ts > 5000) recentHellos.delete(id);
-      fire('onlineCount', recentHellos.size + 1);
-    }
-    setInterval(() => { if (searching) updateOnlineCount(); }, 2500);
-
-    // сколько живых игроков ждут в очереди (по hello-сообщениям за последние 3 с)
     setInterval(() => {
       if (!searching) return;
       const now = Date.now();
       let count = 0;
-      for (const [id, ts] of recentHellos) {
-        if (now - ts < 3000 && id !== myId) count++;
-      }
-      fire('queueSize', { count, roomId });
+      for (const [id, ts] of recentHellos) if (now - ts < 3000 && id !== myId) count++;
+      fire('queueSize', { count });
     }, 1000);
-
-    function hostCodeRoom(code, name) {
-      myName = name || myName;
-      stopSearch();
-      resetRoom();
-      roomId = 'code-' + String(code).toLowerCase();
-      pinnedBrokerIdx = brokerIdx;
-      isHost = true;
-      oppId = null;
-      oppName = 'Друг';
-      setStatus('Комната ' + String(code).toUpperCase() + ' — ждём второго игрока');
-      if (!client || !client.connected) return;
-      client.subscribe(roomTopic(roomId), { qos: 1 }, () => {
-        publishCtrl({ t: 'host-open', name: myName });
-      });
-    }
-
-    function joinCodeRoom(code, name) {
-      myName = name || myName;
-      stopSearch();
-      resetRoom();
-      roomId = 'code-' + String(code).toLowerCase();
-      pinnedBrokerIdx = brokerIdx;
-      isHost = false;
-      oppId = null;
-      oppName = 'Друг';
-      setStatus('Комната ' + String(code).toUpperCase() + ' — подключаемся…');
-      if (!client || !client.connected) return;
-      client.subscribe(roomTopic(roomId), { qos: 1 }, () => {
-        publishCtrl({ t: 'join', name: myName });
-      });
-    }
 
     function onQueueMessage(m) {
       if (!m || !m.id || m.id === myId) return;
       if (m.t === 'hello') {
         recentHellos.set(m.id, Date.now());
-        if (searching && !invited && Date.now() - searchStart > PAIR_DELAY && myId < m.id) {
+        if (searching && !invited && !roomId && Date.now() - searchStart > PAIR_DELAY && myId < m.id) {
           hostRoom({ id: m.id, name: m.name || 'Игрок' });
         }
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
@@ -317,29 +251,63 @@
       }
     }
 
+    /* ---------------- комнаты ---------------- */
     function hostRoom(other) {
       invited = true;
       roomId = 'rm' + rid(12);
-      pinnedBrokerIdx = brokerIdx;
       isHost = true;
       oppId = other.id;
       oppName = other.name;
-      client.subscribe(roomTopic(roomId), { qos: 1 }, () => {
-        publish({ t: 'invite', to: other.id, name: myName, room: roomId }, QUEUE);
-        publishCtrl({ t: 'join', name: myName });
-      });
+      subscribeTopic(roomTopic(roomId), 1);
+      unsubscribeTopic(QUEUE);
+      publish({ t: 'invite', to: other.id, name: myName, room: roomId }, QUEUE, 0);
+      publishCtrl({ t: 'join', name: myName });
+      stopSearch();
     }
 
     function joinRoom(room, hostId, hostName) {
       stopSearch();
       roomId = room;
-      pinnedBrokerIdx = brokerIdx;
       isHost = false;
       oppId = hostId;
       oppName = hostName;
-      client.subscribe(roomTopic(roomId), { qos: 1 }, () => {
-        publishCtrl({ t: 'join', name: myName });
-      });
+      subscribeTopic(roomTopic(roomId), 1);
+      unsubscribeTopic(QUEUE);
+      publishCtrl({ t: 'join', name: myName });
+    }
+
+    function hostCodeRoom(code, name) {
+      myName = name || myName;
+      stopSearch();
+      resetRoom();
+      roomId = 'code-' + String(code).toLowerCase();
+      isHost = true;
+      oppId = null;
+      oppName = 'Друг';
+      subscribeTopic(roomTopic(roomId), 1);
+      publishCtrl({ t: 'host-open', name: myName });
+      fire('netStatus', { text: 'Комната ' + String(code).toUpperCase() + ' — ждём второго игрока' });
+      const ping = setInterval(() => {
+        if (!roomId || inMatch) return clearInterval(ping);
+        publishCtrl({ t: 'host-open', name: myName });
+      }, 4000);
+    }
+
+    function joinCodeRoom(code, name) {
+      myName = name || myName;
+      stopSearch();
+      resetRoom();
+      roomId = 'code-' + String(code).toLowerCase();
+      isHost = false;
+      oppId = null;
+      oppName = 'Друг';
+      subscribeTopic(roomTopic(roomId), 1);
+      publishCtrl({ t: 'join', name: myName });
+      fire('netStatus', { text: 'Комната ' + String(code).toUpperCase() + ' — подключаемся…' });
+      const ping = setInterval(() => {
+        if (!roomId || inMatch) return clearInterval(ping);
+        if (!oppId) publishCtrl({ t: 'join', name: myName });
+      }, 4000);
     }
 
     /* ---------------- сообщения комнаты ---------------- */
@@ -347,17 +315,11 @@
       if (!m || m.id === myId) return;
       lastSeen = Date.now();
 
-      if (m.t === 'join') {
+      if (m.t === 'join' || m.t === 'host-open') {
         if (oppId !== m.id) { oppId = m.id; oppName = m.name || oppName; }
-        if (isHost && !inMatch && !ended) scheduleStart(300);
         if (!inMatch && !ended) {
-          fire('matchFound', {
-            roomId,
-            opponentName: oppName,
-            opponentId: oppId,
-            yourName: myName,
-            duration: 180000,
-          });
+          fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration: 180000 });
+          if (isHost) scheduleStart(400);
         }
       } else if (m.t === 'start') {
         if (m.name) oppName = m.name;
@@ -366,23 +328,16 @@
         if (!inMatch || ended) return;
         scores.opp = typeof m.score === 'number' ? m.score : scores.opp;
         lines.opp = typeof m.lines === 'number' ? m.lines : lines.opp;
-        fire('opponentState', {
-          from: m.id,
-          board: m.board,
-          piece: m.piece,
-          score: m.score,
-          lines: m.lines,
-          level: m.level,
-        });
+        fire('opponentState', { from: m.id, board: m.board, piece: m.piece, score: m.score, lines: m.lines, level: m.level });
       } else if (m.t === 'away') {
         oppAway = true;
-        fire('warn', { text: 'Соперник свернул вкладку — он не может играть, но матч продолжается.' });
+        fire('warn', { text: 'Соперник отошёл (вкладка неактивна). Матч продолжается.' });
       } else if (m.t === 'back') {
         oppAway = false;
         silenceWarned = false;
         fire('connect', {});
       } else if (m.t === 'hb') {
-        if (inMatch && !ended && !m.board) { /* просто живость */ }
+        /* просто признак жизни */
       } else if (m.t === 'topout') {
         if (!ended) endMatch(myId, 'topout');
       } else if (m.t === 'final') {
@@ -401,6 +356,7 @@
       if (pendingStart) clearTimeout(pendingStart);
       pendingStart = setTimeout(() => {
         pendingStart = null;
+        if (inMatch && !ended) return;
         const at = Date.now() + 1600;
         publishCtrl({ t: 'start', at, duration: 180000, name: myName });
         applyStart(at, 180000);
@@ -427,6 +383,7 @@
       silenceTimer = setInterval(checkSilence, 2000);
 
       fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration });
+      fire('netStatus', { text: 'Матч идёт · ' + conns.filter((c) => c.connected).length + '/' + BROKERS.length + ' брокеров' });
 
       const wait = Math.max(0, at - Date.now());
       setTimeout(() => {
@@ -437,21 +394,16 @@
         }, 250);
       }, wait);
     }
-    let timeEndTimer = null;
 
-    let silenceWarned = false;
     function checkSilence() {
       if (!inMatch || ended) return;
       const silent = Date.now() - lastSeen;
-      if (oppAway && silent < AWAY_SILENCE_MS) return; // соперник свернул вкладку — не штрафуем
+      if (oppAway && silent < AWAY_SILENCE_MS) return;
       if (silent > SILENCE_MS) {
         endMatch(myId, 'disconnect');
       } else if (silent > SILENCE_WARN_MS && !silenceWarned) {
         silenceWarned = true;
-        fire('warn', { text: 'Соперник не отвечает — возможно, у него свернута вкладка. Ждём ещё немного…' });
-      } else if (silent < SILENCE_WARN_MS && silenceWarned) {
-        silenceWarned = false;
-        fire('connect', {});
+        fire('warn', { text: 'Соперник не отвечает — проверь его соединение. Матч пока продолжается.' });
       }
     }
 
@@ -460,7 +412,7 @@
       const sendFinal = () => publishCtrl({ t: 'final', score: scores.mine, lines: lines.mine });
       sendFinal();
       setTimeout(sendFinal, 250);
-      setTimeout(sendFinal, 600);
+      setTimeout(sendFinal, 700);
       setTimeout(() => {
         const oppScore = finalOpp ? finalOpp.score : scores.opp;
         const oppLines = finalOpp ? finalOpp.lines : lines.opp;
@@ -491,24 +443,26 @@
     }
 
     function maybeStartRematch() {
-      if (!isHost) return; // стартует тот, кто создал комнату
+      if (!isHost) return;
       scores = { mine: 0, opp: 0 };
       lines = { mine: 0, opp: 0 };
       inMatch = false;
       ended = false;
-      scheduleStart(200);
+      scheduleStart(250);
     }
 
     function resetRoom() {
       clearInterval(hbTimer); clearInterval(silenceTimer); clearInterval(timeEndTimer);
-      if (roomId && client && client.connected) client.unsubscribe(roomTopic(roomId));
+      if (roomId) unsubscribeTopic(roomTopic(roomId));
       roomId = null;
       oppId = null;
       inMatch = false;
       ended = false;
       rematchVotes.clear();
       finalOpp = null;
+      hopState = 0;
     }
+    let hopState = 0;
 
     /* ---------------- события из приложения ---------------- */
     function handleEmit(ev, data) {
@@ -521,7 +475,6 @@
           if (!inMatch) resetRoom();
           break;
         case 'joinRoom':
-          /* в MQTT-режиме комнатой управляет транспорт */
           break;
         case 'hostCode':
           hostCodeRoom(data.code, data.name);
@@ -536,14 +489,7 @@
           const now = Date.now();
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
-          publish({
-            t: 'state',
-            board: data.board,
-            piece: data.piece,
-            score: data.score,
-            lines: data.lines,
-            level: data.level,
-          });
+          publish({ t: 'state', board: data.board, piece: data.piece, score: data.score, lines: data.lines, level: data.level }, roomTopic(roomId), 0);
           break;
         }
         case 'topOut':
@@ -563,6 +509,7 @@
       }
     }
 
+    /* ---------------- видимость вкладки ---------------- */
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
         if (!inMatch || ended) return;
@@ -573,9 +520,7 @@
       });
     }
 
-    setInterval(() => { if (searching) updateOnlineCount(); }, 2500);
-
-    openBroker();
+    connectAll();
     return net;
   };
 })();
