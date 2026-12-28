@@ -1066,8 +1066,14 @@
   });
 
   socket.on('netStatus', (data) => {
+    if (!data || !data.text) return;
     const el = $('netStatus');
-    if (el && data && data.text) el.textContent = data.text;
+    if (el) el.textContent = data.text;
+  });
+
+  socket.on('brokerInfo', (data) => {
+    const g = $('gameNetInfo');
+    if (g && data && data.label) g.textContent = data.label;
   });
 
   socket.on('connect_error', () => {

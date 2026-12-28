@@ -29,8 +29,8 @@
   const roomTopic = (id) => NS + '/room/' + id;
 
   const HELLO_MS = 1000;
-  const STATE_MS = 300;
-  const HB_MS = 2000;
+  const STATE_MS = 350;
+  const HB_MS = 4000;
   const SILENCE_MS = 45000;   // окончательно считаем соперника ушедшим
   const AWAY_SILENCE_MS = 180000; // если соперник честно свернул вкладку — ждём дольше
   const SILENCE_WARN_MS = 15000; // сначала просто предупреждаем
@@ -93,6 +93,7 @@
     let dropCount = 0;
     let connectTimer = null;
     let downTimer = null;
+    let pinnedBrokerIdx = 0; // брокер, на котором создана/найдена комната
 
     function setStatus(text) {
       if (statusText === text) return;
@@ -151,10 +152,14 @@
         dropCount = 0;
         rememberBroker(idx);
         setStatus('Брокер ' + b.label + ' — подключено');
+        fire('brokerInfo', { label: b.label });
         fire('connect', {});
         if (roomId) c.subscribe(roomTopic(roomId), { qos: 1 });
         if (searching) c.subscribe(QUEUE, { qos: 0 });
-        if (inMatch && !ended) publishCtrl({ t: 'hb' });
+        if (inMatch && !ended) {
+          publishCtrl({ t: 'hb' });
+          lastSeen = Date.now();
+        }
       });
 
       c.on('message', (topic, payload) => {
@@ -183,14 +188,20 @@
         net.connected = false;
         dropCount++;
         setStatus('Связь с брокером ' + b.label + ' потеряна, переподключаемся…');
-        // красный баннер показываем только если связи нет дольше 2.5 с
         clearTimeout(downTimer);
         downTimer = setTimeout(() => { if (!net.connected) fire('connect_error', {}); }, 2500);
-        if (dropCount <= 1) {
-          brokerIdx = idx;                 // сначала пробуем тот же брокер
-          setTimeout(openBroker, 800);
+
+        if (roomId) {
+          // ВАЖНО: пока идёт матч, брокер не меняем — иначе соперник останется
+          // на прежнем брокере и связь пропадёт навсегда. Просто переподключаемся.
+          brokerIdx = pinnedBrokerIdx;
+          const delay = Math.min(600 * dropCount, 4000);
+          setTimeout(openBroker, delay);
+        } else if (dropCount <= 1) {
+          brokerIdx = idx;                 // при поиске — сначала тот же
+          setTimeout(openBroker, 700);
         } else {
-          brokerIdx = idx + 1;             // потом переключаемся
+          brokerIdx = idx + 1;             // затем пробуем другой
           scheduleFailover();
         }
       });
@@ -198,6 +209,13 @@
 
     function scheduleFailover() {
       attempt++;
+      if (roomId) {
+        // внутри комнаты брокер фиксирован
+        brokerIdx = pinnedBrokerIdx;
+        setStatus('Переподключаемся к брокеру…');
+        setTimeout(openBroker, Math.min(700 * attempt, 5000));
+        return;
+      }
       brokerIdx = brokerIdx + 1;
       const delay = Math.min(600 + attempt * 400, 5000);
       setStatus('Брокер недоступен, пробуем другой (' + BROKERS[brokerIdx % BROKERS.length].label + ')…');
@@ -260,6 +278,7 @@
       stopSearch();
       resetRoom();
       roomId = 'code-' + String(code).toLowerCase();
+      pinnedBrokerIdx = brokerIdx;
       isHost = true;
       oppId = null;
       oppName = 'Друг';
@@ -275,6 +294,7 @@
       stopSearch();
       resetRoom();
       roomId = 'code-' + String(code).toLowerCase();
+      pinnedBrokerIdx = brokerIdx;
       isHost = false;
       oppId = null;
       oppName = 'Друг';
@@ -300,6 +320,7 @@
     function hostRoom(other) {
       invited = true;
       roomId = 'rm' + rid(12);
+      pinnedBrokerIdx = brokerIdx;
       isHost = true;
       oppId = other.id;
       oppName = other.name;
@@ -312,6 +333,7 @@
     function joinRoom(room, hostId, hostName) {
       stopSearch();
       roomId = room;
+      pinnedBrokerIdx = brokerIdx;
       isHost = false;
       oppId = hostId;
       oppName = hostName;
