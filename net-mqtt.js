@@ -170,7 +170,7 @@
         fire('connect', {});
       } else if (!alive.length && wasConnected) {
         wasConnected = false;
-        fire('connect_error', {});
+        if (!p2pReady) fire('connect_error', {});
       }
     }
     let wasConnected = false;
@@ -184,6 +184,118 @@
       conns.forEach((c) => { if (c.connected) c.client.unsubscribe(topic); });
     }
 
+    /* ---------------- прямое P2P-соединение (WebRTC) ---------------- */
+    let pc = null, dc = null, p2pReady = false;
+    let p2pRetry = null;
+    let p2pAttempts = 0;
+
+    function closeP2P() {
+      p2pReady = false;
+      try { if (dc) dc.close(); } catch (e) {}
+      try { if (pc) pc.close(); } catch (e) {}
+      dc = null; pc = null;
+    }
+
+    function waitIce(connection) {
+      return new Promise((resolve) => {
+        if (connection.iceGatheringState === 'complete') return resolve();
+        const done = () => {
+          if (connection.iceGatheringState === 'complete') {
+            connection.removeEventListener('icegatheringstatechange', done);
+            resolve();
+          }
+        };
+        connection.addEventListener('icegatheringstatechange', done);
+        setTimeout(resolve, 3000); // не ждём вечно
+      });
+    }
+
+    function wireChannel(channel) {
+      dc = channel;
+      channel.onopen = () => {
+        p2pReady = true;
+        lastSeen = Date.now();
+        clearInterval(p2pRetry);
+        p2pRetry = null;
+        fire('connect', {});                       // снимаем красный баннер
+        fire('netStatus', { text: 'Прямой канал с соперником установлен (P2P)' });
+        fire('brokerInfo', { label: 'P2P' });
+      };
+      channel.onclose = () => { p2pReady = false; };
+      channel.onerror = () => { p2pReady = false; };
+      channel.onmessage = (ev) => {
+        let m;
+        try { m = JSON.parse(ev.data); } catch (e) { return; }
+        if (m && m.mid) {
+          if (seenMid.has(m.mid)) return;
+          seenMid.add(m.mid);
+          if (seenMid.size > 600) seenMid.clear();
+        }
+        net.stats.recv++;
+        net.stats.lastRecvAt = Date.now();
+        onRoomMessage(m);
+      };
+    }
+
+    function startP2PRetry() {
+      clearInterval(p2pRetry);
+      p2pAttempts = 0;
+      p2pRetry = setInterval(() => {
+        if (!inMatch || ended || p2pReady || !isHost) { clearInterval(p2pRetry); p2pRetry = null; return; }
+        if (++p2pAttempts > 5) { clearInterval(p2pRetry); p2pRetry = null; return; }
+        setupP2P(true);
+      }, 6000);
+    }
+
+    function setupP2P(isOfferer) {
+      if (typeof RTCPeerConnection === 'undefined' || !roomId) return;
+      closeP2P();
+      try {
+        pc = new RTCPeerConnection({
+          iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:global.stun.twilio.com:3478' },
+          ],
+        });
+      } catch (e) { return; }
+
+      pc.onconnectionstatechange = () => {
+        if (!pc) return;
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') p2pReady = false;
+      };
+
+      if (isOfferer) {
+        pc.onicecandidate = () => { /* non-trickle: кандидаты уходят внутри SDP */ };
+        wireChannel(pc.createDataChannel('game', { ordered: true }));
+        pc.createOffer()
+          .then((offer) => pc.setLocalDescription(offer))
+          .then(() => waitIce(pc))
+          .then(() => publishCtrl({ t: 'rtc-offer', sdp: pc.localDescription.sdp }))
+          .catch((e) => console.warn('P2P offer error', e));
+      } else {
+        pc.ondatachannel = (ev) => wireChannel(ev.channel);
+      }
+    }
+
+    function onRtcOffer(m) {
+      if (!m.sdp || !roomId) return;
+      if (p2pReady) return;
+      setupP2P(false);
+      if (!pc) return;
+      pc.setRemoteDescription({ type: 'offer', sdp: m.sdp })
+        .then(() => pc.createAnswer())
+        .then((answer) => pc.setLocalDescription(answer))
+        .then(() => waitIce(pc))
+        .then(() => publishCtrl({ t: 'rtc-answer', sdp: pc.localDescription.sdp }))
+        .catch((e) => console.warn('P2P answer error', e));
+    }
+
+    function onRtcAnswer(m) {
+      if (!pc || !m.sdp) return;
+      pc.setRemoteDescription({ type: 'answer', sdp: m.sdp })
+        .catch((e) => console.warn('P2P setRemote(answer) error', e));
+    }
+
     net.stats = { sent: 0, recv: 0, lastRecvAt: 0 };
     function stats() {
       return {
@@ -192,6 +304,7 @@
         lastRecvAge: net.stats.lastRecvAt ? Date.now() - net.stats.lastRecvAt : -1,
         brokers: conns.filter((c) => c.connected).length,
         room: roomId,
+        link: p2pReady ? 'p2p' : 'mqtt',
       };
     }
     net.getStats = stats;
@@ -208,7 +321,14 @@
     function publish(obj, topic, qos) {
       conns.forEach((c) => publishOne(c, obj, topic, qos));
     }
-    function publishCtrl(obj) { publish(obj, roomTopic(roomId), 1); }
+    // Служебные сообщения (старт, конец матча, реванш, выход) отправляем и по P2P,
+    // и через брокеры — что дойдёт первым, дубли отсекаются по mid.
+    function publishCtrl(obj) {
+      if (p2pReady && dc && dc.readyState === 'open') {
+        try { dc.send(payloadFor(obj)); } catch (e) {}
+      }
+      publish(obj, roomTopic(roomId), 1);
+    }
 
     /* ---------------- очередь / поиск ---------------- */
     function startSearch(name) {
@@ -315,6 +435,15 @@
       if (!m || m.id === myId) return;
       lastSeen = Date.now();
 
+      if (m.t === 'rtc-offer') {
+        onRtcOffer(m);
+        return;
+      }
+      if (m.t === 'rtc-answer') {
+        onRtcAnswer(m);
+        return;
+      }
+
       if (m.t === 'join' || m.t === 'host-open') {
         if (oppId !== m.id) { oppId = m.id; oppName = m.name || oppName; }
         if (!inMatch && !ended) {
@@ -378,11 +507,13 @@
       lastSeen = Date.now();
 
       clearInterval(hbTimer);
-      hbTimer = setInterval(() => { if (inMatch && !ended) publishCtrl({ t: 'hb' }); }, HB_MS);
+      hbTimer = setInterval(() => { if (inMatch && !ended && !p2pReady) publishCtrl({ t: 'hb' }); }, HB_MS);
       clearInterval(silenceTimer);
       silenceTimer = setInterval(checkSilence, 2000);
 
       fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration });
+      // поднимаем прямой канал: хост делает offer (второй игрок ждёт)
+      if (isHost) { setupP2P(true); startP2PRetry(); }
       fire('netStatus', { text: 'Матч идёт · ' + conns.filter((c) => c.connected).length + '/' + BROKERS.length + ' брокеров' });
 
       const wait = Math.max(0, at - Date.now());
@@ -433,6 +564,8 @@
       clearInterval(hbTimer);
       clearInterval(silenceTimer);
       clearInterval(timeEndTimer);
+      clearInterval(p2pRetry);
+      p2pRetry = null;
       fire('gameOver', {
         winnerId,
         reason,
@@ -453,6 +586,7 @@
 
     function resetRoom() {
       clearInterval(hbTimer); clearInterval(silenceTimer); clearInterval(timeEndTimer);
+      closeP2P();
       if (roomId) unsubscribeTopic(roomTopic(roomId));
       roomId = null;
       oppId = null;
@@ -489,7 +623,12 @@
           const now = Date.now();
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
-          publish({ t: 'state', board: data.board, piece: data.piece, score: data.score, lines: data.lines, level: data.level }, roomTopic(roomId), 0);
+          const msg = { t: 'state', board: data.board, piece: data.piece, score: data.score, lines: data.lines, level: data.level };
+          if (p2pReady && dc && dc.readyState === 'open') {
+            try { dc.send(payloadFor(msg)); } catch (e) { publish(msg, roomTopic(roomId), 0); }
+          } else {
+            publish(msg, roomTopic(roomId), 0);
+          }
           break;
         }
         case 'topOut':

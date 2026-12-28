@@ -1436,7 +1436,7 @@
         'режим: ' + (state.mode || '—') + (state.running ? ' (идёт матч)' : ''),
       ];
       if (st) {
-        lines.push('каналов связи: ' + st.brokers);
+        lines.push('каналов до брокеров: ' + st.brokers + ' · данные: ' + (st.link === 'p2p' ? 'P2P напрямую' : 'через брокер'));
         lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
         lines.push('последнее сообщение: ' + (st.lastRecvAge < 0 ? '—' : st.lastRecvAge + ' мс назад'));
       }
