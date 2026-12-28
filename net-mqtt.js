@@ -15,10 +15,15 @@
     return;
   }
 
+  // Порядок важен: первым идёт брокер на стандартном порту 443 —
+  // такие соединения почти никогда не блокируются провайдерами и фаерволами.
   const BROKERS = [
-    'wss://broker.emqx.io:8084/mqtt',
-    'wss://broker.hivemq.com:8884/mqtt',
+    { label: 'shiftr :443', url: 'wss://public.cloud.shiftr.io', opts: { username: 'public', password: 'public' } },
+    { label: 'eclipse :443', url: 'wss://mqtt.eclipseprojects.io:443/mqtt', opts: {} },
+    { label: 'HiveMQ :8884', url: 'wss://broker.hivemq.com:8884/mqtt', opts: {} },
+    { label: 'EMQX :8084', url: 'wss://broker.emqx.io:8084/mqtt', opts: {} },
   ];
+  const BROKER_KEY = 'tetrisDuelBroker';
   const NS = 'tetrisduel/v1';
   const QUEUE = NS + '/queue';
   const roomTopic = (id) => NS + '/room/' + id;
@@ -53,7 +58,7 @@
     function fire(ev, data) { (listeners[ev] || []).forEach((cb) => { try { cb(data); } catch (e) { console.error(e); } }); }
 
     let client = null;
-    let brokerIdx = 0;
+    let brokerIdx = savedBrokerIdx();
     let everConnected = false;
 
     // состояние
@@ -79,34 +84,75 @@
     let helloTimer = null, hbTimer = null, silenceTimer = null, lastStateSent = 0;
     let pendingStart = null;
 
-    /* ---------------- подключение ---------------- */
-    function openBroker() {
-      const url = BROKERS[brokerIdx % BROKERS.length];
+    /* ---------------- подключение с перебором брокеров ---------------- */
+    let statusText = '';
+    let attempt = 0;
+    let dropCount = 0;
+    let connectTimer = null;
+
+    function setStatus(text) {
+      if (statusText === text) return;
+      statusText = text;
+      fire('netStatus', { text });
+    }
+
+    function savedBrokerIdx() {
       try {
-        client = mqtt.connect(url, {
+        const v = parseInt(localStorage.getItem(BROKER_KEY) || '0', 10);
+        return Number.isFinite(v) ? v : 0;
+      } catch (e) { return 0; }
+    }
+
+    function rememberBroker(idx) {
+      try { localStorage.setItem(BROKER_KEY, String(idx)); } catch (e) {}
+    }
+
+    function openBroker() {
+      if (client) { try { client.end(true); } catch (e) {} client = null; }
+      const idx = brokerIdx % BROKERS.length;
+      const b = BROKERS[idx];
+      setStatus('Подключаемся к брокеру ' + b.label + '…');
+
+      let c;
+      try {
+        c = mqtt.connect(b.url, Object.assign({
           clientId: 'td_' + myId,
-          keepalive: 30,
+          keepalive: 45,
           clean: true,
-          reconnectPeriod: 4000,
-          connectTimeout: 9000,
+          reconnectPeriod: 0,      // переподключением управляем сами
+          connectTimeout: 8000,
           protocolVersion: 4,
-        });
+        }, b.opts));
       } catch (e) {
         console.warn('MQTT: не удалось создать клиент', e);
-        fire('connect_error', {});
+        scheduleFailover();
         return;
       }
+      client = c;
 
-      client.on('connect', () => {
+      clearTimeout(connectTimer);
+      connectTimer = setTimeout(() => {
+        if (!c.connected) {
+          console.warn('MQTT: таймаут подключения к ' + b.label);
+          try { c.end(true); } catch (e) {}
+          scheduleFailover();
+        }
+      }, 9000);
+
+      c.on('connect', () => {
+        clearTimeout(connectTimer);
         net.connected = true;
         everConnected = true;
+        dropCount = 0;
+        rememberBroker(idx);
+        setStatus('Брокер ' + b.label + ' — подключено');
         fire('connect', {});
-        if (roomId) client.subscribe(roomTopic(roomId), { qos: 1 });
-        if (searching) client.subscribe(QUEUE, { qos: 0 });
-        if (inMatch && !ended) publish({ t: 'hb' }, roomTopic(roomId));
+        if (roomId) c.subscribe(roomTopic(roomId), { qos: 1 });
+        if (searching) c.subscribe(QUEUE, { qos: 0 });
+        if (inMatch && !ended) publishCtrl({ t: 'hb' });
       });
 
-      client.on('message', (topic, payload) => {
+      c.on('message', (topic, payload) => {
         let m;
         try { m = JSON.parse(payload.toString()); } catch (e) { return; }
         if (m && m.mid) {
@@ -118,24 +164,37 @@
         else if (roomId && topic === roomTopic(roomId)) onRoomMessage(m);
       });
 
-      client.on('error', (err) => {
-        console.warn('MQTT error:', err && err.message);
-        if (!everConnected) {
-          // первый брокер не ответил — пробуем следующий
-          try { client.end(true); } catch (e) {}
-          brokerIdx++;
-          setTimeout(openBroker, 300);
-        } else {
-          fire('connect_error', {});
+      c.on('error', (err) => {
+        console.warn('MQTT error (' + b.label + '):', err && err.message);
+        if (!c.connected) {
+          clearTimeout(connectTimer);
+          try { c.end(true); } catch (e) {}
+          scheduleFailover();
         }
       });
 
-      client.on('close', () => {
-        if (net.connected) {
-          net.connected = false;
-          fire('connect_error', {});
+      c.on('close', () => {
+        if (!net.connected) return;
+        net.connected = false;
+        dropCount++;
+        setStatus('Связь с брокером ' + b.label + ' потеряна, переподключаемся…');
+        fire('connect_error', {});
+        if (dropCount <= 1) {
+          brokerIdx = idx;                 // сначала пробуем тот же брокер
+          setTimeout(openBroker, 800);
+        } else {
+          brokerIdx = idx + 1;             // потом переключаемся
+          scheduleFailover();
         }
       });
+    }
+
+    function scheduleFailover() {
+      attempt++;
+      brokerIdx = brokerIdx + 1;
+      const delay = Math.min(600 + attempt * 400, 5000);
+      setStatus('Брокер недоступен, пробуем другой (' + BROKERS[brokerIdx % BROKERS.length].label + ')…');
+      setTimeout(openBroker, delay);
     }
 
     function publish(obj, topic) {

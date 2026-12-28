@@ -1033,11 +1033,20 @@
 
   socket.on('connect', () => {
     state.myId = socket.id;
-    if (state.mode !== 'online') setBanner('');
+    setBanner('');
+    if (state.pendingSearch) {
+      state.pendingSearch = false;
+      socket.emit('findMatch', { name: state.myName });
+    }
+  });
+
+  socket.on('netStatus', (data) => {
+    const el = $('netStatus');
+    if (el && data && data.text) el.textContent = data.text;
   });
 
   socket.on('connect_error', () => {
-    setBanner('Нет связи с игровым сервером. Онлайн-дуэли пока недоступны — тренировка с ботом работает.');
+    setBanner('Нет связи с игровым сервером — переподключаемся. Можно пока потренироваться с ботом.');
   });
 
   socket.on('disconnect', (reason) => {
@@ -1120,18 +1129,23 @@
     Sound.init();
     const name = safeName();
     state.myName = name;
-    if (!socket.connected) {
-      setBanner('Нет связи с сервером — онлайн-режим недоступен. Попробуйте тренировку с ботом или обновите страницу.');
-      socket.connect && socket.connect();
-      return;
-    }
     state.mode = 'online';
+    state.myName = name;
     showScreen('waiting');
     els.waitingText.textContent = 'Ты в очереди. Как только кто-то зайдёт — матч начнётся.';
+    if (!socket.connected) {
+      // ещё подключаемся к брокеру — встанем в очередь сразу после соединения
+      state.pendingSearch = true;
+      setBanner('Подключаемся к игровому серверу…');
+      if (socket.connect) socket.connect();
+      return;
+    }
+    state.pendingSearch = false;
     socket.emit('findMatch', { name });
   });
 
   els.cancelQueueBtn.addEventListener('click', () => {
+    state.pendingSearch = false;
     socket.emit('cancelQueue');
     socket.emit('leaveRoom');
     state.roomId = null;

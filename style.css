@@ -228,3 +228,9 @@ kbd {
 }
 .net-banner.ok { background: #14342a; color: #c8f7e4; border-bottom-color: rgba(52,211,153,.4); }
 @media (max-width: 560px) { .net-banner { top: 56px; font-size: 13px; padding: 8px 12px; } }
+
+.net-status {
+  font-size: 13px; color: var(--muted); margin: -6px 0 16px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.net-banner.info { background: #16324a; color: #cfe9ff; border-bottom-color: rgba(34,211,238,.4); }
