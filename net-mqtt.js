@@ -1,0 +1,415 @@
+/* ============================================================
+   MQTT-транспорт для Tetris Duel 1v1
+   Позволяет играть онлайн БЕЗ собственного сервера: сайт можно
+   держать на любом статическом хостинге (GitHub Pages и т.п.),
+   а игроки находят друг друга через публичный MQTT-брокер.
+   Протокол полностью совместим с интерфейсом socket.io-версии:
+   on('waiting'|'matchFound'|'gameStart'|'opponentState'|'gameOver'
+      |'rematchVote'|'connect'|'connect_error'|'onlineCount'),
+   emit('findMatch'|'cancelQueue'|'gameState'|'topOut'|'rematch'|'leaveRoom')
+   ============================================================ */
+(() => {
+  'use strict';
+  if (typeof mqtt === 'undefined') {
+    console.warn('mqtt.js не загружен — P2P-режим недоступен');
+    return;
+  }
+
+  const BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt',
+  ];
+  const NS = 'tetrisduel/v1';
+  const QUEUE = NS + '/queue';
+  const roomTopic = (id) => NS + '/room/' + id;
+
+  const HELLO_MS = 1000;
+  const STATE_MS = 200;
+  const HB_MS = 2000;
+  const SILENCE_MS = 9000;
+  const PAIR_DELAY = 700;
+
+  const rid = (n = 10) => {
+    const abc = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    let s = '';
+    for (let i = 0; i < n; i++) s += abc[Math.floor(Math.random() * abc.length)];
+    return s;
+  };
+
+  window.createMqttNet = function createMqttNet() {
+    const listeners = {};
+    const myId = rid(12);
+
+    const net = {
+      transport: 'mqtt',
+      id: myId,
+      connected: false,
+      on(ev, cb) { (listeners[ev] || (listeners[ev] = [])).push(cb); return net; },
+      emit(ev, data) { handleEmit(ev, data || {}); },
+      connect() { openBroker(); },
+      close() { try { client && client.end(true); } catch (e) {} },
+    };
+
+    function fire(ev, data) { (listeners[ev] || []).forEach((cb) => { try { cb(data); } catch (e) { console.error(e); } }); }
+
+    let client = null;
+    let brokerIdx = 0;
+    let everConnected = false;
+
+    // состояние
+    let myName = 'Игрок';
+    let searching = false;
+    let searchStart = 0;
+    let invited = false;
+    let roomId = null;
+    let isHost = false;
+    let oppId = null;
+    let oppName = 'Соперник';
+    let inMatch = false;
+    let ended = false;
+    let matchEnd = 0;
+    let lastSeen = 0;
+    let scores = { mine: 0, opp: 0 };
+    let lines = { mine: 0, opp: 0 };
+    let finalOpp = null;
+    const seenMid = new Set();
+    const rematchVotes = new Set();
+    const recentHellos = new Map();
+
+    let helloTimer = null, hbTimer = null, silenceTimer = null, lastStateSent = 0;
+    let pendingStart = null;
+
+    /* ---------------- подключение ---------------- */
+    function openBroker() {
+      const url = BROKERS[brokerIdx % BROKERS.length];
+      try {
+        client = mqtt.connect(url, {
+          clientId: 'td_' + myId,
+          keepalive: 30,
+          clean: true,
+          reconnectPeriod: 4000,
+          connectTimeout: 9000,
+          protocolVersion: 4,
+        });
+      } catch (e) {
+        console.warn('MQTT: не удалось создать клиент', e);
+        fire('connect_error', {});
+        return;
+      }
+
+      client.on('connect', () => {
+        net.connected = true;
+        everConnected = true;
+        fire('connect', {});
+        if (roomId) client.subscribe(roomTopic(roomId), { qos: 1 });
+        if (searching) client.subscribe(QUEUE, { qos: 0 });
+        if (inMatch && !ended) publish({ t: 'hb' }, roomTopic(roomId));
+      });
+
+      client.on('message', (topic, payload) => {
+        let m;
+        try { m = JSON.parse(payload.toString()); } catch (e) { return; }
+        if (m && m.mid) {
+          if (seenMid.has(m.mid)) return;
+          seenMid.add(m.mid);
+          if (seenMid.size > 400) seenMid.clear();
+        }
+        if (topic === QUEUE) onQueueMessage(m);
+        else if (roomId && topic === roomTopic(roomId)) onRoomMessage(m);
+      });
+
+      client.on('error', (err) => {
+        console.warn('MQTT error:', err && err.message);
+        if (!everConnected) {
+          // первый брокер не ответил — пробуем следующий
+          try { client.end(true); } catch (e) {}
+          brokerIdx++;
+          setTimeout(openBroker, 300);
+        } else {
+          fire('connect_error', {});
+        }
+      });
+
+      client.on('close', () => {
+        if (net.connected) {
+          net.connected = false;
+          fire('connect_error', {});
+        }
+      });
+    }
+
+    function publish(obj, topic) {
+      if (!client || !client.connected) return;
+      const payload = JSON.stringify(Object.assign({ id: myId, mid: rid(8), ts: Date.now() }, obj));
+      client.publish(topic || roomTopic(roomId), payload, { qos: 0 });
+    }
+    function publishCtrl(obj) {
+      if (!client || !client.connected) return;
+      const payload = JSON.stringify(Object.assign({ id: myId, mid: rid(8), ts: Date.now() }, obj));
+      client.publish(roomTopic(roomId), payload, { qos: 1 });
+    }
+
+    /* ---------------- очередь / поиск ---------------- */
+    function startSearch(name) {
+      myName = name || myName;
+      if (!net.connected) { openBroker(); }
+      searching = true;
+      invited = false;
+      searchStart = Date.now();
+      if (client && client.connected) client.subscribe(QUEUE, { qos: 0 });
+      fire('waiting', {});
+      clearInterval(helloTimer);
+      const hello = () => publish({ t: 'hello', name: myName }, QUEUE);
+      hello();
+      helloTimer = setInterval(hello, HELLO_MS);
+      updateOnlineCount();
+    }
+
+    function stopSearch() {
+      searching = false;
+      clearInterval(helloTimer);
+      helloTimer = null;
+    }
+
+    function updateOnlineCount() {
+      const now = Date.now();
+      for (const [id, ts] of recentHellos) if (now - ts > 5000) recentHellos.delete(id);
+      fire('onlineCount', recentHellos.size + 1);
+    }
+    setInterval(() => { if (searching) updateOnlineCount(); }, 2500);
+
+    function onQueueMessage(m) {
+      if (!m || !m.id || m.id === myId) return;
+      if (m.t === 'hello') {
+        recentHellos.set(m.id, Date.now());
+        if (searching && !invited && Date.now() - searchStart > PAIR_DELAY && myId < m.id) {
+          hostRoom({ id: m.id, name: m.name || 'Игрок' });
+        }
+      } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
+        joinRoom(m.room, m.id, m.name || 'Игрок');
+      }
+    }
+
+    function hostRoom(other) {
+      invited = true;
+      roomId = 'rm' + rid(12);
+      isHost = true;
+      oppId = other.id;
+      oppName = other.name;
+      client.subscribe(roomTopic(roomId), { qos: 1 }, () => {
+        publish({ t: 'invite', to: other.id, name: myName, room: roomId }, QUEUE);
+        publishCtrl({ t: 'join', name: myName });
+      });
+    }
+
+    function joinRoom(room, hostId, hostName) {
+      stopSearch();
+      roomId = room;
+      isHost = false;
+      oppId = hostId;
+      oppName = hostName;
+      client.subscribe(roomTopic(roomId), { qos: 1 }, () => {
+        publishCtrl({ t: 'join', name: myName });
+      });
+    }
+
+    /* ---------------- сообщения комнаты ---------------- */
+    function onRoomMessage(m) {
+      if (!m || m.id === myId) return;
+      lastSeen = Date.now();
+
+      if (m.t === 'join') {
+        if (oppId !== m.id) { oppId = m.id; oppName = m.name || oppName; }
+        if (isHost && !inMatch && !ended) scheduleStart(300);
+        if (!inMatch && !ended) {
+          fire('matchFound', {
+            roomId,
+            opponentName: oppName,
+            opponentId: oppId,
+            yourName: myName,
+            duration: 180000,
+          });
+        }
+      } else if (m.t === 'start') {
+        applyStart(m.at, m.duration || 180000);
+      } else if (m.t === 'state') {
+        if (!inMatch || ended) return;
+        scores.opp = typeof m.score === 'number' ? m.score : scores.opp;
+        lines.opp = typeof m.lines === 'number' ? m.lines : lines.opp;
+        fire('opponentState', {
+          from: m.id,
+          board: m.board,
+          piece: m.piece,
+          score: m.score,
+          lines: m.lines,
+          level: m.level,
+        });
+      } else if (m.t === 'hb') {
+        if (inMatch && !ended && !m.board) { /* просто живость */ }
+      } else if (m.t === 'topout') {
+        if (!ended) endMatch(myId, 'topout');
+      } else if (m.t === 'final') {
+        finalOpp = { score: m.score || 0, lines: m.lines || 0 };
+      } else if (m.t === 'rematch') {
+        rematchVotes.add(m.id);
+        fire('rematchVote', {});
+        if (rematchVotes.has(myId) && rematchVotes.size >= 2) maybeStartRematch();
+      } else if (m.t === 'bye') {
+        if (inMatch && !ended) endMatch(myId, 'leave');
+        else if (!inMatch) resetRoom();
+      }
+    }
+
+    function scheduleStart(delay) {
+      if (pendingStart) clearTimeout(pendingStart);
+      pendingStart = setTimeout(() => {
+        pendingStart = null;
+        const at = Date.now() + 1600;
+        publishCtrl({ t: 'start', at, duration: 180000 });
+        applyStart(at, 180000);
+      }, delay);
+    }
+
+    function applyStart(at, duration) {
+      if (inMatch && !ended) return;
+      stopSearch();
+      ended = false;
+      inMatch = true;
+      finalOpp = null;
+      rematchVotes.clear();
+      scores = { mine: 0, opp: 0 };
+      lines = { mine: 0, opp: 0 };
+      matchEnd = at + duration;
+      lastSeen = Date.now();
+
+      clearInterval(hbTimer);
+      hbTimer = setInterval(() => { if (inMatch && !ended) publishCtrl({ t: 'hb' }); }, HB_MS);
+      clearInterval(silenceTimer);
+      silenceTimer = setInterval(checkSilence, 2000);
+
+      fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration });
+
+      const wait = Math.max(0, at - Date.now());
+      setTimeout(() => {
+        fire('gameStart', { startTime: at, endTime: matchEnd, duration });
+        clearInterval(timeEndTimer);
+        timeEndTimer = setInterval(() => {
+          if (inMatch && !ended && Date.now() >= matchEnd) { clearInterval(timeEndTimer); finishByTime(); }
+        }, 250);
+      }, wait);
+    }
+    let timeEndTimer = null;
+
+    function checkSilence() {
+      if (!inMatch || ended) return;
+      if (Date.now() - lastSeen > SILENCE_MS) endMatch(myId, 'disconnect');
+    }
+
+    function finishByTime() {
+      if (ended) return;
+      const sendFinal = () => publishCtrl({ t: 'final', score: scores.mine, lines: lines.mine });
+      sendFinal();
+      setTimeout(sendFinal, 250);
+      setTimeout(sendFinal, 600);
+      setTimeout(() => {
+        const oppScore = finalOpp ? finalOpp.score : scores.opp;
+        const oppLines = finalOpp ? finalOpp.lines : lines.opp;
+        scores.opp = oppScore;
+        lines.opp = oppLines;
+        let winner;
+        if (scores.mine > oppScore) winner = myId;
+        else if (oppScore > scores.mine) winner = oppId;
+        else winner = 'draw';
+        endMatch(winner, 'time');
+      }, 1500);
+    }
+
+    function endMatch(winnerId, reason) {
+      if (ended) return;
+      ended = true;
+      inMatch = false;
+      clearInterval(hbTimer);
+      clearInterval(silenceTimer);
+      clearInterval(timeEndTimer);
+      fire('gameOver', {
+        winnerId,
+        reason,
+        scores: { [myId]: scores.mine, [oppId || 'opponent']: scores.opp },
+        lines: { [myId]: lines.mine, [oppId || 'opponent']: lines.opp },
+        names: { [myId]: myName, [oppId || 'opponent']: oppName },
+      });
+    }
+
+    function maybeStartRematch() {
+      if (!isHost) return; // стартует тот, кто создал комнату
+      scores = { mine: 0, opp: 0 };
+      lines = { mine: 0, opp: 0 };
+      inMatch = false;
+      ended = false;
+      scheduleStart(200);
+    }
+
+    function resetRoom() {
+      clearInterval(hbTimer); clearInterval(silenceTimer); clearInterval(timeEndTimer);
+      if (roomId && client && client.connected) client.unsubscribe(roomTopic(roomId));
+      roomId = null;
+      oppId = null;
+      inMatch = false;
+      ended = false;
+      rematchVotes.clear();
+      finalOpp = null;
+    }
+
+    /* ---------------- события из приложения ---------------- */
+    function handleEmit(ev, data) {
+      switch (ev) {
+        case 'findMatch':
+          startSearch(data.name);
+          break;
+        case 'cancelQueue':
+          stopSearch();
+          if (!inMatch) resetRoom();
+          break;
+        case 'joinRoom':
+          /* в MQTT-режиме комнатой управляет транспорт */
+          break;
+        case 'gameState': {
+          if (!inMatch || ended) return;
+          scores.mine = typeof data.score === 'number' ? data.score : scores.mine;
+          lines.mine = typeof data.lines === 'number' ? data.lines : lines.mine;
+          const now = Date.now();
+          if (now - lastStateSent < STATE_MS) return;
+          lastStateSent = now;
+          publish({
+            t: 'state',
+            board: data.board,
+            piece: data.piece,
+            score: data.score,
+            lines: data.lines,
+            level: data.level,
+          });
+          break;
+        }
+        case 'topOut':
+          publishCtrl({ t: 'topout' });
+          endMatch(oppId, 'topout');
+          break;
+        case 'rematch':
+          rematchVotes.add(myId);
+          publishCtrl({ t: 'rematch' });
+          if (rematchVotes.size >= 2) maybeStartRematch();
+          else if (!isHost) setTimeout(() => { if (rematchVotes.size >= 2) maybeStartRematch(); }, 1500);
+          break;
+        case 'leaveRoom':
+          if (roomId) publishCtrl({ t: 'bye' });
+          resetRoom();
+          break;
+      }
+    }
+
+    setInterval(() => { if (searching) updateOnlineCount(); }, 2500);
+
+    openBroker();
+    return net;
+  };
+})();

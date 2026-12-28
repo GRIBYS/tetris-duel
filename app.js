@@ -1,0 +1,1315 @@
+/* ================= Tetris Duel 1v1 — client ================= */
+(() => {
+  'use strict';
+
+  const COLS = 10, ROWS = 20;
+  const MATCH_DURATION_DEFAULT = 3 * 60 * 1000;
+
+  const COLORS = {
+    0: 'rgba(255,255,255,0.035)',
+    1: '#22d3ee', // I
+    2: '#3b82f6', // J
+    3: '#f59e0b', // L
+    4: '#facc15', // O
+    5: '#34d399', // S
+    6: '#a78bfa', // T
+    7: '#f87171', // Z
+  };
+
+  const SHAPES = {
+    I: [[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]],
+    J: [[2,0,0],[2,2,2],[0,0,0]],
+    L: [[0,0,3],[3,3,3],[0,0,0]],
+    O: [[4,4],[4,4]],
+    S: [[0,5,5],[5,5,0],[0,0,0]],
+    T: [[0,6,0],[6,6,6],[0,0,0]],
+    Z: [[7,7,0],[0,7,7],[0,0,0]],
+  };
+  const PIECE_KEYS = ['I','J','L','O','S','T','Z'];
+
+  const LEVEL_LINES = 10;
+
+  /* ---------------- Утилиты ---------------- */
+  function rotateCW(m) {
+    const n = m.length;
+    const out = Array.from({length: n}, () => Array(n).fill(0));
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) out[x][n - 1 - y] = m[y][x];
+    return out;
+  }
+  function rotateCCW(m) {
+    const n = m.length;
+    const out = Array.from({length: n}, () => Array(n).fill(0));
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) out[n - 1 - x][y] = m[y][x];
+    return out;
+  }
+  function emptyBoard() {
+    return Array.from({length: ROWS}, () => Array(COLS).fill(0));
+  }
+  function cloneBoard(b) { return b.map(r => r.slice()); }
+
+  function encodeBoard(b) { return b.map(r => r.join('')).join('|'); }
+  function decodeBoard(s) {
+    if (!s) return emptyBoard();
+    return s.split('|').map(row => row.split('').map(Number));
+  }
+
+  /* ---------------- Звук ---------------- */
+  const Sound = {
+    enabled: true,
+    ctx: null,
+    init() {
+      if (!this.ctx) {
+        try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { this.ctx = null; }
+      }
+      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+    },
+    beep(freq, dur = 0.06, type = 'square', vol = 0.05) {
+      if (!this.enabled) return;
+      this.init();
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(g); g.connect(this.ctx.destination);
+      osc.start(t); osc.stop(t + dur + 0.02);
+    },
+    move() { this.beep(220, 0.03, 'square', 0.03); },
+    rotate() { this.beep(340, 0.04, 'triangle', 0.035); },
+    lock() { this.beep(150, 0.06, 'square', 0.045); },
+    clear(n) {
+      const base = 440;
+      for (let i = 0; i < n; i++) setTimeout(() => this.beep(base + i * 120, 0.09, 'triangle', 0.06), i * 60);
+    },
+    over() {
+      [392, 330, 262, 196].forEach((f, i) => setTimeout(() => this.beep(f, 0.16, 'sawtooth', 0.05), i * 130));
+    },
+    win() {
+      [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => this.beep(f, 0.14, 'triangle', 0.06), i * 110));
+    },
+  };
+
+  /* ---------------- Игровой движок ---------------- */
+  class Game {
+    constructor(opts = {}) {
+      this.block = opts.block || 30;
+      this.ctx2d = opts.ctx;
+      this.isAI = !!opts.isAI;
+      this.onScoreChange = opts.onScoreChange || (() => {});
+      this.onTopOut = opts.onTopOut || (() => {});
+      this.onLineClear = opts.onLineClear || (() => {});
+      this.onSpawn = opts.onSpawn || (() => {});
+      this.ghost = opts.ghost !== false;
+
+      this.board = emptyBoard();
+      this.score = 0;
+      this.lines = 0;
+      this.level = 1;
+      this.combo = -1;
+      this.bag = [];
+      this.queue = [];
+      this.holdPiece = null;
+      this.holdUsed = false;
+      this.piece = null;
+      this.pieceX = 0;
+      this.pieceY = 0;
+      this.pieceKey = null;
+      this.pieceMatrix = null;
+      this.dropAcc = 0;
+      this.lockTimer = 0;
+      this.lockResets = 0;
+      this.running = false;
+      this.dead = false;
+
+      this.dasTimer = 0;
+      this.dasDir = 0;
+      this.dasCharged = false;
+      this.softTimer = 0;
+      this.softHeld = false;
+
+      // AI
+      this.botTarget = null;
+      this.botStepTimer = 0;
+      this.botDelay = opts.botDelay || 90;
+      this.botThinkAcc = 0;
+    }
+
+    reset() {
+      this.board = emptyBoard();
+      this.score = 0;
+      this.lines = 0;
+      this.level = 1;
+      this.combo = -1;
+      this.bag = [];
+      this.queue = [];
+      this.holdPiece = null;
+      this.holdUsed = false;
+      this.dropAcc = 0;
+      this.lockTimer = 0;
+      this.lockResets = 0;
+      this.dead = false;
+      this.running = true;
+      this.botTarget = null;
+      this.botThinkAcc = 0;
+      this.fillQueue();
+      this.spawn();
+    }
+
+    fillQueue() {
+      while (this.queue.length < 5) {
+        if (this.bag.length === 0) {
+          this.bag = PIECE_KEYS.slice();
+          for (let i = this.bag.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [this.bag[i], this.bag[j]] = [this.bag[j], this.bag[i]];
+          }
+        }
+        this.queue.push(this.bag.pop());
+      }
+    }
+
+    spawn(key) {
+      this.fillQueue();
+      this.pieceKey = key || this.queue.shift();
+      this.fillQueue();
+      this.pieceMatrix = SHAPES[this.pieceKey].map(r => r.slice());
+      this.pieceX = Math.floor((COLS - this.pieceMatrix.length) / 2);
+      this.pieceY = 0;
+      this.lockTimer = 0;
+      this.lockResets = 0;
+      this.dropAcc = 0;
+      this.holdUsed = false;
+      this.botTarget = null;
+
+      if (this.collides(this.pieceMatrix, this.pieceX, this.pieceY)) {
+        // Попытка поднять фигуру наверх
+        this.pieceY = -1;
+        if (this.collides(this.pieceMatrix, this.pieceX, this.pieceY)) {
+          this.die();
+          return;
+        }
+      }
+      if (this.isAI) this.botTarget = computeBotTarget(this);
+      if (this.onSpawn) this.onSpawn(this.pieceKey);
+    }
+
+    collides(matrix, px, py) {
+      for (let y = 0; y < matrix.length; y++) {
+        for (let x = 0; x < matrix.length; x++) {
+          if (!matrix[y][x]) continue;
+          const bx = px + x, by = py + y;
+          if (bx < 0 || bx >= COLS || by >= ROWS) return true;
+          if (by >= 0 && this.board[by][bx]) return true;
+        }
+      }
+      return false;
+    }
+
+    move(dx) {
+      if (!this.running || this.dead || !this.pieceMatrix) return false;
+      if (!this.collides(this.pieceMatrix, this.pieceX + dx, this.pieceY)) {
+        this.pieceX += dx;
+        this.lockTimer = 0;
+        return true;
+      }
+      return false;
+    }
+
+    rotate(dir = 1) {
+      if (!this.running || this.dead || !this.pieceMatrix) return false;
+      const rotated = dir > 0 ? rotateCW(this.pieceMatrix) : rotateCCW(this.pieceMatrix);
+      const kicks = [0, -1, 1, -2, 2];
+      for (const k of kicks) {
+        if (!this.collides(rotated, this.pieceX + k, this.pieceY)) {
+          this.pieceMatrix = rotated;
+          this.pieceX += k;
+          this.lockTimer = 0;
+          return true;
+        }
+      }
+      // попытка сдвига вверх (для I у стены)
+      for (const k of kicks) {
+        if (!this.collides(rotated, this.pieceX + k, this.pieceY - 1)) {
+          this.pieceMatrix = rotated;
+          this.pieceX += k;
+          this.pieceY -= 1;
+          this.lockTimer = 0;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    softDrop() {
+      if (!this.running || this.dead) return;
+      if (!this.collides(this.pieceMatrix, this.pieceX, this.pieceY + 1)) {
+        this.pieceY += 1;
+        this.score += 1;
+        this.lockTimer = 0;
+        this.dropAcc = 0;
+        this.onScoreChange(this.score);
+      } else {
+        // мягкое падение не фиксирует фигуру мгновенно — работает обычная задержка
+        this.dropAcc = 0;
+      }
+    }
+
+    hardDrop() {
+      if (!this.running || this.dead || !this.pieceMatrix) return;
+      let dist = 0;
+      while (!this.collides(this.pieceMatrix, this.pieceX, this.pieceY + 1)) {
+        this.pieceY += 1;
+        dist++;
+      }
+      this.score += dist * 2;
+      this.onScoreChange(this.score);
+      this.lockPiece();
+    }
+
+    hold() {
+      if (!this.running || this.dead || this.holdUsed || !this.pieceMatrix) return;
+      const cur = this.pieceKey;
+      if (this.holdPiece) {
+        const h = this.holdPiece;
+        this.holdPiece = cur;
+        this.spawn(h);
+      } else {
+        this.holdPiece = cur;
+        this.spawn();
+      }
+      this.holdUsed = true;
+    }
+
+    ghostY() {
+      let y = this.pieceY;
+      while (!this.collides(this.pieceMatrix, this.pieceX, y + 1)) y++;
+      return y;
+    }
+
+    lockPiece() {
+      const m = this.pieceMatrix;
+      for (let y = 0; y < m.length; y++) {
+        for (let x = 0; x < m.length; x++) {
+          if (!m[y][x]) continue;
+          const by = this.pieceY + y, bx = this.pieceX + x;
+          if (by < 0) { this.die(); return; }
+          if (by < ROWS && bx >= 0 && bx < COLS) this.board[by][bx] = m[y][x];
+        }
+      }
+      this.pieceMatrix = null;
+      Sound.lock();
+      this.clearLines();
+      if (!this.dead) this.spawn();
+    }
+
+    clearLines() {
+      let cleared = 0;
+      for (let y = ROWS - 1; y >= 0; y--) {
+        if (this.board[y].every(v => v !== 0)) {
+          this.board.splice(y, 1);
+          this.board.unshift(Array(COLS).fill(0));
+          cleared++;
+          y++;
+        }
+      }
+      if (cleared > 0) {
+        this.combo++;
+        const baseTable = {1: 100, 2: 300, 3: 500, 4: 800};
+        let gain = (baseTable[cleared] || 0) * this.level;
+        if (this.combo > 0) gain += 50 * this.combo * this.level;
+        this.score += gain;
+        this.lines += cleared;
+        const newLevel = Math.floor(this.lines / LEVEL_LINES) + 1;
+        if (newLevel !== this.level) this.level = newLevel;
+        this.onLineClear(cleared, this.combo);
+        this.onScoreChange(this.score);
+        Sound.clear(cleared);
+      } else {
+        this.combo = -1;
+      }
+    }
+
+    die() {
+      if (this.dead) return;
+      this.dead = true;
+      this.running = false;
+      this.pieceMatrix = null;
+      Sound.over();
+      this.onTopOut();
+    }
+
+    gravityInterval() {
+      return Math.max(70, 850 - (this.level - 1) * 65);
+    }
+
+    update(dt) {
+      if (!this.running || this.dead) return;
+
+      // DAS / авто-повтор
+      if (this.dasDir !== 0) {
+        this.dasTimer += dt;
+        const delay = this.dasCharged ? 45 : 150;
+        if (this.dasTimer >= delay) {
+          this.dasTimer = 0;
+          this.dasCharged = true;
+          if (this.move(this.dasDir)) Sound.move();
+        }
+      }
+
+      // мягкое падение
+      if (this.softHeld) {
+        this.softTimer += dt;
+        while (this.softTimer >= 45) {
+          this.softTimer -= 45;
+          if (!this.collides(this.pieceMatrix, this.pieceX, this.pieceY + 1)) {
+            this.pieceY += 1;
+            this.score += 1;
+            this.onScoreChange(this.score);
+            this.lockTimer = 0;
+          } else break;
+        }
+      }
+
+      // AI
+      if (this.isAI) {
+        this.botStepTimer += dt;
+        if (this.botStepTimer >= this.botDelay) {
+          this.botStepTimer = 0;
+          this.botStep();
+        }
+      }
+
+      // гравитация
+      if (this.pieceMatrix) {
+        this.dropAcc += dt;
+        const gi = this.gravityInterval();
+        while (this.dropAcc >= gi) {
+          this.dropAcc -= gi;
+          if (!this.collides(this.pieceMatrix, this.pieceX, this.pieceY + 1)) {
+            this.pieceY += 1;
+            this.lockTimer = 0;
+          } else break;
+        }
+
+        // блокировка
+        if (this.collides(this.pieceMatrix, this.pieceX, this.pieceY + 1)) {
+          this.lockTimer += dt;
+          if (this.lockTimer >= 450) this.lockPiece();
+        } else {
+          this.lockTimer = 0;
+        }
+      }
+    }
+
+    botStep() {
+      if (!this.botTarget || !this.pieceMatrix) return;
+      const t = this.botTarget;
+      // сколько поворотов сделать
+      const targetRot = t.matrix;
+      // сначала поворот
+      if (!sameMatrix(this.pieceMatrix, targetRot)) {
+        this.rotate(1);
+        return;
+      }
+      if (this.pieceX < t.x) { this.move(1); return; }
+      if (this.pieceX > t.x) { this.move(-1); return; }
+      this.hardDrop();
+    }
+
+    /* ---------------- Отрисовка ---------------- */
+    drawBlock(g, x, y, colorIdx, size, alpha = 1, ghost = false) {
+      const px = x * size, py = y * size;
+      const color = COLORS[colorIdx] || COLORS[1];
+      if (ghost) {
+        g.globalAlpha = 0.22;
+        g.strokeStyle = color;
+        g.lineWidth = 2;
+        g.strokeRect(px + 1.5, py + 1.5, size - 3, size - 3);
+        g.globalAlpha = 1;
+        return;
+      }
+      g.globalAlpha = alpha;
+      g.fillStyle = color;
+      g.fillRect(px, py, size, size);
+      // блик
+      g.fillStyle = 'rgba(255,255,255,0.28)';
+      g.fillRect(px, py, size, Math.max(2, size * 0.14));
+      g.fillStyle = 'rgba(0,0,0,0.22)';
+      g.fillRect(px, py + size - Math.max(2, size * 0.14), size, Math.max(2, size * 0.14));
+      g.globalAlpha = 1;
+      g.strokeStyle = 'rgba(0,0,0,0.35)';
+      g.lineWidth = 1;
+      g.strokeRect(px + 0.5, py + 0.5, size - 1, size - 1);
+    }
+
+    draw(showGhost = true) {
+      const g = this.ctx2d;
+      if (!g) return;
+      const s = this.block;
+      g.clearRect(0, 0, COLS * s, ROWS * s);
+
+      // сетка
+      g.fillStyle = 'rgba(255,255,255,0.03)';
+      for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) g.fillRect(x*s, y*s, s-1, s-1);
+
+      // стакан
+      for (let y = 0; y < ROWS; y++) {
+        for (let x = 0; x < COLS; x++) {
+          const v = this.board[y][x];
+          if (v) this.drawBlock(g, x, y, v, s);
+        }
+      }
+
+      if (this.pieceMatrix && !this.dead) {
+        // призрак
+        if (showGhost && this.ghost) {
+          const gy = this.ghostY();
+          for (let y = 0; y < this.pieceMatrix.length; y++) {
+            for (let x = 0; x < this.pieceMatrix.length; x++) {
+              if (this.pieceMatrix[y][x] && gy + y >= 0) this.drawBlock(g, this.pieceX + x, gy + y, this.pieceMatrix[y][x], s, 1, true);
+            }
+          }
+        }
+        for (let y = 0; y < this.pieceMatrix.length; y++) {
+          for (let x = 0; x < this.pieceMatrix.length; x++) {
+            if (this.pieceMatrix[y][x]) this.drawBlock(g, this.pieceX + x, this.pieceY + y, this.pieceMatrix[y][x], s);
+          }
+        }
+      }
+    }
+  }
+
+  function sameMatrix(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let y = 0; y < a.length; y++) for (let x = 0; x < a.length; x++) if (a[y][x] !== b[y][x]) return false;
+    return true;
+  }
+
+  /* ---------------- Мини-ИИ для бота ---------------- */
+  function computeBotTarget(game) {
+    const m0 = game.pieceMatrix;
+    let best = null;
+    let bestScore = -Infinity;
+    let m = m0.map(r => r.slice());
+    for (let rot = 0; rot < 4; rot++) {
+      const w = m.length;
+      for (let x = -2; x < COLS + 2; x++) {
+        if (game.collides(m, x, 0)) continue;
+        // падаем до упора
+        let y = 0;
+        while (!game.collides(m, x, y + 1)) y++;
+        // симуляция
+        const b = cloneBoard(game.board);
+        let bad = false;
+        for (let yy = 0; yy < w; yy++) for (let xx = 0; xx < w; xx++) {
+          if (m[yy][xx]) {
+            const by = y + yy, bx = x + xx;
+            if (by < 0) { bad = true; continue; }
+            b[by][bx] = m[yy][xx];
+          }
+        }
+        if (bad) continue;
+        // очистка линий
+        let cleared = 0;
+        for (let yy = ROWS - 1; yy >= 0; yy--) {
+          if (b[yy].every(v => v !== 0)) { b.splice(yy, 1); b.unshift(Array(COLS).fill(0)); cleared++; yy++; }
+        }
+        const sc = evalBoard(b, cleared);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = { matrix: m.map(r => r.slice()), x };
+        }
+      }
+      m = rotateCW(m);
+      if (w === 2) break; // O не крутится
+    }
+    return best;
+  }
+
+  function evalBoard(b, cleared) {
+    const heights = Array(COLS).fill(0);
+    let holes = 0;
+    for (let x = 0; x < COLS; x++) {
+      let seen = false;
+      for (let y = 0; y < ROWS; y++) {
+        if (b[y][x]) {
+          if (!seen) { heights[x] = ROWS - y; seen = true; }
+        } else if (seen) holes++;
+      }
+    }
+    let agg = 0, bump = 0;
+    for (let x = 0; x < COLS; x++) {
+      agg += heights[x];
+      if (x > 0) bump += Math.abs(heights[x] - heights[x - 1]);
+    }
+    return 0.760666 * cleared - 0.510066 * agg - 0.35663 * holes - 0.184483 * bump;
+  }
+
+  /* ================= UI / приложение ================= */
+  const $ = (id) => document.getElementById(id);
+
+  const els = {
+    screens: {
+      lobby: $('screen-lobby'),
+      waiting: $('screen-waiting'),
+      game: $('screen-game'),
+      result: $('screen-result'),
+    },
+    nameInput: $('nameInput'),
+    onlineBtn: $('onlineBtn'),
+    botBtn: $('botBtn'),
+    cancelQueueBtn: $('cancelQueueBtn'),
+    waitingText: $('waitingText'),
+    onlineCount: $('onlineCount'),
+    soundBtn: $('soundBtn'),
+    // game
+    youName: $('youName'), oppName: $('oppName'),
+    youScore: $('youScore'), oppScore: $('oppScore'),
+    timerText: $('timerText'),
+    myScore: $('myScore'), myLines: $('myLines'), myLevel: $('myLevel'), myCombo: $('myCombo'),
+    oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppTitle: $('oppTitle'),
+    leaveBtn: $('leaveBtn'),
+    // result
+    resultEmoji: $('resultEmoji'), resultTitle: $('resultTitle'), resultReason: $('resultReason'),
+    resYouName: $('resYouName'), resOppName: $('resOppName'),
+    resYouScore: $('resYouScore'), resOppScore: $('resOppScore'),
+    resYouLines: $('resYouLines'), resOppLines: $('resOppLines'),
+    rematchBtn: $('rematchBtn'), toLobbyBtn: $('toLobbyBtn'), rematchHint: $('rematchHint'),
+    statWins: $('statWins'), statLosses: $('statLosses'), statBest: $('statBest'),
+  };
+
+  const state = {
+    mode: null, // 'online' | 'bot'
+    myGame: null,
+    oppGame: null, // только в режиме бота
+    oppBoard: null,
+    oppPiece: null,
+    oppScore: 0,
+    oppLines: 0,
+    oppLevel: 1,
+    oppName: 'Соперник',
+    myName: 'Вы',
+    myId: null,
+    roomId: null,
+    matchEnd: 0,
+    rafId: null,
+    lastTs: 0,
+    running: false,
+    lastSend: 0,
+    rematchSent: false,
+    resultShown: false,
+  };
+
+  /* ------- Статистика в localStorage ------- */
+  const Stats = {
+    key: 'tetrisDuelStats',
+    get() {
+      try {
+        return JSON.parse(localStorage.getItem(this.key)) || { wins: 0, losses: 0, best: 0 };
+      } catch (e) { return { wins: 0, losses: 0, best: 0 }; }
+    },
+    save(s) { try { localStorage.setItem(this.key, JSON.stringify(s)); } catch (e) {} },
+    addWin() { const s = this.get(); s.wins++; this.save(s); this.render(); },
+    addLoss() { const s = this.get(); s.losses++; this.save(s); this.render(); },
+    addDraw() { this.render(); },
+    setBest(v) {
+      const s = this.get();
+      if (v > (s.best || 0)) { s.best = v; this.save(s); }
+      this.render();
+    },
+    render() {
+      const s = this.get();
+      els.statWins.textContent = s.wins || 0;
+      els.statLosses.textContent = s.losses || 0;
+      els.statBest.textContent = s.best || 0;
+    },
+  };
+
+  function showScreen(name) {
+    Object.values(els.screens).forEach(s => s.classList.remove('active'));
+    els.screens[name].classList.add('active');
+  }
+
+  function safeName() {
+    let n = (els.nameInput.value || '').trim().slice(0, 20);
+    if (!n) {
+      n = 'Игрок' + Math.floor(1000 + Math.random() * 9000);
+      els.nameInput.value = n;
+    }
+    try { localStorage.setItem('tetrisDuelName', n); } catch (e) {}
+    return n;
+  }
+
+  /* ---------------- Canvas setup ---------------- */
+  const mainCanvas = $('mainCanvas');
+  const oppCanvas = $('oppCanvas');
+  const nextCanvas = $('nextCanvas');
+  const holdCanvas = $('holdCanvas');
+
+  function setupCanvas(canvas, w, h) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return ctx;
+  }
+
+  let mainCtx, oppCtx, nextCtx, holdCtx;
+  const MAIN_BLOCK = 30;
+
+  function computeSizes() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (w >= 900) return { main: 300, opp: 150, mini: 96 };
+    if (w >= 560) {
+      const main = Math.max(190, Math.min(280, Math.floor(w * 0.42)));
+      return { main, opp: Math.round(main * 0.46), mini: 70 };
+    }
+    // телефон: доска должна целиком влезть по высоте
+    let main = Math.min(260, Math.floor(w * 0.54));
+    const budget = h - 330; // шапка + матч-бар + панели + кнопки
+    if (budget > 200) main = Math.min(main, Math.floor(budget / 2));
+    return { main, opp: Math.round(main * 0.38), mini: 54 };
+  }
+
+  function initCanvases() {
+    const sizes = computeSizes();
+    const mainW = sizes.main;
+    const mainH = mainW * 2;
+    mainCtx = setupCanvas(mainCanvas, mainW, mainH);
+    const oppW = sizes.opp;
+    oppCtx = setupCanvas(oppCanvas, oppW, oppW * 2);
+    const miniSize = sizes.mini;
+    nextCtx = setupCanvas(nextCanvas, miniSize, miniSize);
+    holdCtx = setupCanvas(holdCanvas, miniSize, miniSize);
+    state.mainBlock = mainW / COLS;
+    state.oppBlock = oppW / COLS;
+    state.miniSize = miniSize;
+    if (state.myGame) {
+      state.myGame.block = state.mainBlock;
+      state.myGame.draw();
+    }
+    if (state.oppGame) state.oppGame.block = state.oppBlock;
+  }
+
+  window.addEventListener('resize', () => {
+    clearTimeout(window.__rz);
+    window.__rz = setTimeout(initCanvases, 150);
+  });
+
+  /* ---------------- Прорисовка мини-панелей ---------------- */
+  function drawMini(ctx, key, size) {
+    ctx.clearRect(0, 0, size, size);
+    if (!key) return;
+    const m = SHAPES[key];
+    const cells = [];
+    let minX = 9, maxX = -1, minY = 9, maxY = -1;
+    for (let y = 0; y < m.length; y++) for (let x = 0; x < m.length; x++) {
+      if (m[y][x]) {
+        cells.push([x, y, m[y][x]]);
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+      }
+    }
+    const w = maxX - minX + 1, h = maxY - minY + 1;
+    const cell = Math.floor(Math.min(size / (w + 1), size / (h + 1)));
+    const offX = (size - w * cell) / 2, offY = (size - h * cell) / 2;
+    for (const [x, y, c] of cells) {
+      const px = offX + (x - minX) * cell, py = offY + (y - minY) * cell;
+      ctx.fillStyle = COLORS[c];
+      ctx.fillRect(px, py, cell - 1, cell - 1);
+      ctx.fillStyle = 'rgba(255,255,255,0.25)';
+      ctx.fillRect(px, py, cell - 1, Math.max(2, cell * 0.15));
+    }
+  }
+
+  function drawBoard(ctx, board, block, active, opts = {}) {
+    const w = COLS * block, h = ROWS * block;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = 'rgba(255,255,255,0.03)';
+    for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) ctx.fillRect(x*block, y*block, block-1, block-1);
+    if (!board) return;
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const v = board[y] && board[y][x];
+        if (v) drawSimpleBlock(ctx, x, y, v, block);
+      }
+    }
+    if (active && active.matrix) {
+      for (let y = 0; y < active.matrix.length; y++) for (let x = 0; x < active.matrix.length; x++) {
+        if (active.matrix[y][x] && active.y + y >= 0) drawSimpleBlock(ctx, active.x + x, active.y + y, active.matrix[y][x], block);
+      }
+    }
+  }
+
+  function drawSimpleBlock(g, x, y, ci, size) {
+    const color = COLORS[ci] || COLORS[1];
+    g.fillStyle = color;
+    g.fillRect(x*size, y*size, size, size);
+    g.fillStyle = 'rgba(255,255,255,0.22)';
+    g.fillRect(x*size, y*size, size, Math.max(1, size*0.16));
+    g.strokeStyle = 'rgba(0,0,0,0.3)';
+    g.lineWidth = 1;
+    g.strokeRect(x*size+0.5, y*size+0.5, size-1, size-1);
+  }
+
+  /* ---------------- Игровой цикл ---------------- */
+  function loop(ts) {
+    if (!state.running) return;
+    if (!state.lastTs) state.lastTs = ts;
+    let dt = Math.min(80, ts - state.lastTs);
+    state.lastTs = ts;
+
+    const g = state.myGame;
+    if (g && g.running) {
+      g.update(dt);
+      g.draw();
+    }
+    const og = state.oppGame;
+    if (og) {
+      og.update(dt);
+      drawBoard(oppCtx, og.board, state.oppBlock, og.pieceMatrix ? { matrix: og.pieceMatrix, x: og.pieceX, y: og.pieceY } : null);
+      state.oppScore = og.score;
+      state.oppLines = og.lines;
+      state.oppLevel = og.level;
+    } else if (state.oppBoard) {
+      drawBoard(oppCtx, state.oppBoard, state.oppBlock, state.oppPiece);
+    }
+
+    // отправка состояния
+    if (state.mode === 'online' && g && Date.now() - state.lastSend > 110) {
+      state.lastSend = Date.now();
+      const active = g.pieceMatrix ? { matrix: g.pieceMatrix, x: g.pieceX, y: g.pieceY } : null;
+      socket.emit('gameState', {
+        board: encodeBoard(g.board),
+        piece: active,
+        score: g.score,
+        lines: g.lines,
+        level: g.level,
+      });
+    }
+
+    updateHUD();
+
+    // таймер
+    if (state.running && state.matchEnd) {
+      const ms = Math.max(0, state.matchEnd - Date.now());
+      const total = Math.ceil(ms / 1000);
+      const m = Math.floor(total / 60);
+      const s = total % 60;
+      els.timerText.textContent = m + ':' + String(s).padStart(2, '0');
+      const box = els.timerText.parentElement;
+      if (ms < 30000) box.classList.add('danger'); else box.classList.remove('danger');
+      if (ms <= 0) {
+        // время вышло — ждём решения сервера, локально просто останавливаем
+        if (state.mode === 'bot') finishLocal('time');
+      }
+    }
+
+    requestAnimationFrame(loop);
+  }
+
+  function updateHUD() {
+    const g = state.myGame;
+    if (!g) return;
+    els.myScore.textContent = g.score;
+    els.myLines.textContent = g.lines;
+    els.myLevel.textContent = g.level;
+    els.myCombo.textContent = g.combo > 0 ? g.combo + 'x' : '—';
+    els.youScore.textContent = g.score;
+    els.oppScore.textContent = state.oppScore || 0;
+    els.oppLines.textContent = state.oppLines || 0;
+    els.oppLevel.textContent = state.oppLevel || 1;
+    drawMini(nextCtx, g.queue[0], state.miniSize);
+    drawMini(holdCtx, g.holdPiece, state.miniSize);
+  }
+
+  /* ---------------- Запуск матча ---------------- */
+  function createMyGame() {
+    if (state.myGame) {
+      state.myGame.running = false;
+    }
+    const g = new Game({
+      block: state.mainBlock || MAIN_BLOCK,
+      ctx: mainCtx,
+      onScoreChange: (s) => { Stats.setBest(s); },
+      onTopOut: () => {
+        if (state.mode === 'online') {
+          socket.emit('topOut');
+          state.running = false;
+          stopLoop();
+        } else {
+          finishLocal('topout');
+        }
+      },
+    });
+    state.myGame = g;
+    return g;
+  }
+
+  function startMatch({ mode, duration, oppName, myName }) {
+    state.mode = mode;
+    state.oppName = oppName || 'Соперник';
+    state.myName = myName || 'Вы';
+    state.oppScore = 0;
+    state.oppLines = 0;
+    state.oppLevel = 1;
+    state.oppBoard = emptyBoard();
+    state.oppPiece = null;
+    state.oppGame = null;
+    state.resultShown = false;
+    state.rematchSent = false;
+
+    els.youName.textContent = state.myName;
+    els.oppName.textContent = state.oppName;
+    els.oppTitle.textContent = state.oppName;
+    if (els.rematchHint) els.rematchHint.textContent = '';
+
+    initCanvases();
+    showScreen('game');
+
+    const g = createMyGame();
+    g.reset();
+
+    if (mode === 'bot') {
+      const bot = new Game({
+        block: state.oppBlock,
+        ctx: null,
+        isAI: true,
+        botDelay: 70,
+        ghost: false,
+        onTopOut: () => {
+          // бот забил стакан — считаем как победу игрока по топ-ауту? В тренировке просто рестартим бота
+          setTimeout(() => { if (state.running) { bot.reset(); } }, 800);
+        },
+      });
+      state.oppGame = bot;
+      bot.reset();
+    }
+
+    stopLoop();
+    state.matchEnd = Date.now() + (duration || MATCH_DURATION_DEFAULT);
+    state.lastTs = 0;
+    state.running = true;
+    state.rafId = requestAnimationFrame(loop);
+    Sound.init();
+  }
+
+  function stopLoop() {
+    if (state.rafId) cancelAnimationFrame(state.rafId);
+    state.rafId = null;
+    state.running = false;
+  }
+
+  /* ---------------- Завершение матча ---------------- */
+  function finishLocal(reason) {
+    if (state.resultShown) return;
+    state.resultShown = true;
+    stopLoop();
+    const my = state.myGame ? state.myGame.score : 0;
+    const opp = state.oppGame ? state.oppGame.score : (state.oppScore || 0);
+    const myLines = state.myGame ? state.myGame.lines : 0;
+    const oppLines = state.oppGame ? state.oppGame.lines : (state.oppLines || 0);
+    let winnerId;
+    if (reason === 'topout') winnerId = 'opp';
+    else if (my > opp) winnerId = 'me';
+    else if (opp > my) winnerId = 'opp';
+    else winnerId = 'draw';
+    showResult({
+      winnerId,
+      reason,
+      myScore: my, oppScore: opp,
+      myLines, oppLines,
+    });
+  }
+
+  function showResult({ winnerId, reason, myScore, oppScore, myLines, oppLines }) {
+    state.resultShown = true;
+    state.running = false;
+    stopLoop();
+    const my = state.myGame;
+    if (my) { my.running = false; my.draw(); }
+
+    els.resYouName.textContent = state.myName;
+    els.resOppName.textContent = state.oppName;
+    els.resYouScore.textContent = myScore;
+    els.resOppScore.textContent = oppScore;
+    els.resYouLines.textContent = myLines + ' линий';
+    els.resOppLines.textContent = oppLines + ' линий';
+
+    const reasons = {
+      time: 'Время вышло.',
+      topout: 'Стакан переполнен.',
+      leave: 'Соперник покинул матч.',
+      disconnect: 'Соперник отключился.',
+      bot: 'Матч завершён.',
+    };
+
+    let win;
+    if (winnerId === 'draw') {
+      win = null;
+      els.resultEmoji.textContent = '🤝';
+      els.resultTitle.textContent = 'Ничья';
+      Stats.addDraw();
+    } else if (winnerId === 'me') {
+      win = true;
+      els.resultEmoji.textContent = '🏆';
+      els.resultTitle.textContent = 'Победа!';
+      Stats.addWin();
+      Sound.win();
+    } else {
+      win = false;
+      els.resultEmoji.textContent = '💀';
+      els.resultTitle.textContent = 'Поражение';
+      Stats.addLoss();
+      Sound.over();
+    }
+
+    let rtxt = reasons[reason] || '';
+    if (reason === 'topout' && win === false) rtxt = 'Твой стакан переполнился — поражение.';
+    if (reason === 'topout' && win === true) rtxt = 'Соперник забил стакан — победа!';
+    if (reason === 'time') {
+      rtxt = win === null ? 'Счёт равный — ничья.' : (win ? 'Ты набрал больше очков за 3 минуты.' : 'Соперник набрал больше очков за 3 минуты.');
+    }
+    els.resultReason.textContent = rtxt;
+
+    els.rematchBtn.style.display = state.mode === 'online' ? '' : 'none';
+    els.rematchHint.textContent = '';
+    showScreen('result');
+    Stats.setBest(myScore);
+  }
+
+  /* ---------------- Socket.IO ---------------- */
+  const netBanner = $('netBanner');
+  let bannerTimer = null;
+  function setBanner(text, ok = false, autoHide = 0) {
+    if (!netBanner) return;
+    if (bannerTimer) clearTimeout(bannerTimer);
+    if (!text) { netBanner.hidden = true; return; }
+    netBanner.textContent = text;
+    netBanner.classList.toggle('ok', ok);
+    netBanner.hidden = false;
+    if (autoHide) bannerTimer = setTimeout(() => { netBanner.hidden = true; }, autoHide);
+  }
+
+  // Глобальный перехват ошибок: вместо белого экрана пользователь увидит сообщение
+  window.addEventListener('error', (e) => {
+    console.error(e.error || e.message);
+    setBanner('Что-то пошло не так на странице: ' + (e.message || 'ошибка скрипта') + '. Попробуйте обновить.');
+  });
+
+  // Транспорт: свой Node-сервер (socket.io) или P2P через публичный MQTT-брокер
+  // (нужно для статического хостинга вроде GitHub Pages — сервер не требуется).
+  const socket = (() => {
+    const dead = {
+      on() {}, emit() {}, id: null, connected: false, connect() {},
+      transport: 'none',
+    };
+    if (typeof io === 'function') {
+      try {
+        const s = io({ transports: ['websocket', 'polling'], reconnectionDelayMax: 3000 });
+        s.transport = 'socket';
+        return s;
+      } catch (err) {
+        console.warn('Не удалось подключиться к серверу', err);
+      }
+    }
+    if (typeof window.createMqttNet === 'function') {
+      try {
+        return window.createMqttNet();
+      } catch (err) {
+        console.warn('Не удалось запустить P2P-режим', err);
+      }
+    }
+    console.warn('Онлайн-режим недоступен — доступна тренировка с ботом.');
+    return dead;
+  })();
+
+  socket.on('connect', () => {
+    state.myId = socket.id;
+    if (state.mode !== 'online') setBanner('');
+  });
+
+  socket.on('connect_error', () => {
+    setBanner('Нет связи с игровым сервером. Онлайн-дуэли пока недоступны — тренировка с ботом работает.');
+  });
+
+  socket.on('disconnect', (reason) => {
+    if (state.mode !== 'online') {
+      setBanner('Соединение с сервером потеряно, переподключаемся…');
+    }
+  });
+
+  socket.on('onlineCount', (n) => {
+    els.onlineCount.textContent = n;
+  });
+
+  socket.on('waiting', () => {
+    showScreen('waiting');
+    els.waitingText.textContent = 'Ты в очереди. Как только кто-то зайдёт — матч начнётся.';
+  });
+
+  socket.on('queueCancelled', () => {
+    if (state.mode !== 'online' || !state.roomId) showScreen('lobby');
+  });
+
+  socket.on('matchFound', (data) => {
+    state.roomId = data.roomId;
+    state.oppName = data.opponentName;
+    state.myName = data.yourName;
+    socket.emit('joinRoom', { roomId: data.roomId });
+    showScreen('waiting');
+    els.waitingText.textContent = `Соперник найден: ${data.opponentName}. Приготовься!`;
+  });
+
+  socket.on('gameStart', (data) => {
+    if (!state.roomId) return;
+    startMatch({
+      mode: 'online',
+      duration: data.duration,
+      oppName: state.oppName,
+      myName: state.myName,
+    });
+  });
+
+  socket.on('opponentState', (data) => {
+    if (!state.running) {
+      // обновим счёт даже после конца
+      state.oppScore = data.score || 0;
+      state.oppLines = data.lines || 0;
+      return;
+    }
+    state.oppBoard = decodeBoard(data.board);
+    state.oppPiece = data.piece || null;
+    state.oppScore = data.score || 0;
+    state.oppLines = data.lines || 0;
+    state.oppLevel = data.level || 1;
+  });
+
+  socket.on('gameOver', (data) => {
+    if (state.mode !== 'online') return;
+    const myId = socket.id;
+    const myScore = data.scores ? (data.scores[myId] || 0) : (state.myGame ? state.myGame.score : 0);
+    let oppId = Object.keys(data.scores || {}).find(id => id !== myId);
+    const oppScore = data.scores ? (data.scores[oppId] || 0) : (state.oppScore || 0);
+    const winnerId = data.winnerId === 'draw' ? 'draw' : (data.winnerId === myId ? 'me' : 'opp');
+    const myLines = state.myGame ? state.myGame.lines : 0;
+    const oppLines = data.lines ? (data.lines[oppId] || 0) : (state.oppLines || 0);
+    state.roomId = state.roomId; // комнату сохраняем для реванша
+    showResult({ winnerId, reason: data.reason, myScore, oppScore, myLines, oppLines });
+  });
+
+  socket.on('rematchVote', () => {
+    els.rematchHint.textContent = 'Соперник хочет реванш!';
+  });
+
+  socket.on('disconnect', () => {
+    if (state.running && state.mode === 'online') {
+      showResult({ winnerId: 'opp', reason: 'disconnect', myScore: state.myGame ? state.myGame.score : 0, oppScore: state.oppScore || 0, myLines: state.myGame ? state.myGame.lines : 0, oppLines: state.oppLines || 0 });
+    }
+  });
+
+  /* ---------------- Кнопки ---------------- */
+  els.onlineBtn.addEventListener('click', () => {
+    Sound.init();
+    const name = safeName();
+    state.myName = name;
+    if (!socket.connected) {
+      setBanner('Нет связи с сервером — онлайн-режим недоступен. Попробуйте тренировку с ботом или обновите страницу.');
+      socket.connect && socket.connect();
+      return;
+    }
+    state.mode = 'online';
+    showScreen('waiting');
+    els.waitingText.textContent = 'Ты в очереди. Как только кто-то зайдёт — матч начнётся.';
+    socket.emit('findMatch', { name });
+  });
+
+  els.cancelQueueBtn.addEventListener('click', () => {
+    socket.emit('cancelQueue');
+    socket.emit('leaveRoom');
+    state.roomId = null;
+    state.mode = null;
+    showScreen('lobby');
+  });
+
+  els.botBtn.addEventListener('click', () => {
+    Sound.init();
+    const name = safeName();
+    startMatch({ mode: 'bot', duration: MATCH_DURATION_DEFAULT, oppName: 'Бот-Тетрис', myName: name });
+  });
+
+  els.leaveBtn.addEventListener('click', () => {
+    if (state.mode === 'online') {
+      socket.emit('leaveRoom');
+      state.roomId = null;
+    }
+    stopLoop();
+    showScreen('lobby');
+  });
+
+  els.rematchBtn.addEventListener('click', () => {
+    if (state.mode !== 'online' || !state.roomId) return;
+    state.rematchSent = true;
+    els.rematchBtn.disabled = true;
+    socket.emit('rematch');
+    els.rematchHint.textContent = 'Ждём согласия соперника…';
+    setTimeout(() => { els.rematchBtn.disabled = false; }, 4000);
+  });
+
+  els.toLobbyBtn.addEventListener('click', () => {
+    if (state.mode === 'online') {
+      socket.emit('leaveRoom');
+      state.roomId = null;
+    }
+    stopLoop();
+    state.mode = null;
+    showScreen('lobby');
+  });
+
+  els.soundBtn.addEventListener('click', () => {
+    Sound.enabled = !Sound.enabled;
+    els.soundBtn.textContent = Sound.enabled ? '🔊' : '🔇';
+    if (Sound.enabled) Sound.init();
+  });
+
+  /* ---------------- Клавиатура ---------------- */
+  const keyMap = {
+    ArrowLeft: 'left', ArrowRight: 'right', ArrowDown: 'down',
+    ArrowUp: 'rotate', KeyX: 'rotate', KeyZ: 'rotateCCW',
+    Space: 'drop', KeyC: 'hold', ShiftLeft: 'hold',
+  };
+
+  document.addEventListener('keydown', (e) => {
+    if (!state.running) return;
+    if (document.activeElement === els.nameInput) return;
+    const act = keyMap[e.code];
+    if (!act) return;
+    e.preventDefault();
+    const g = state.myGame;
+    if (!g || !g.running) return;
+
+    if (e.repeat) return;
+
+    switch (act) {
+      case 'left':
+        if (g.move(-1)) Sound.move();
+        g.dasDir = -1; g.dasTimer = 0; g.dasCharged = false;
+        break;
+      case 'right':
+        if (g.move(1)) Sound.move();
+        g.dasDir = 1; g.dasTimer = 0; g.dasCharged = false;
+        break;
+      case 'down':
+        g.softHeld = true;
+        g.softTimer = 45;
+        g.softDrop();
+        break;
+      case 'rotate':
+        if (g.rotate(1)) Sound.rotate();
+        break;
+      case 'rotateCCW':
+        if (g.rotate(-1)) Sound.rotate();
+        break;
+      case 'drop':
+        g.hardDrop();
+        break;
+      case 'hold':
+        g.hold();
+        break;
+    }
+  });
+
+  document.addEventListener('keyup', (e) => {
+    const act = keyMap[e.code];
+    if (!act) return;
+    const g = state.myGame;
+    if (!g) return;
+    if (act === 'left' && g.dasDir === -1) g.dasDir = 0;
+    if (act === 'right' && g.dasDir === 1) g.dasDir = 0;
+    if (act === 'down') { g.softHeld = false; g.softTimer = 0; }
+  });
+
+  /* ---------------- Тач-управление ---------------- */
+  document.querySelectorAll('#touchControls button').forEach(btn => {
+    const act = btn.dataset.act;
+    const start = (e) => {
+      e.preventDefault();
+      const g = state.myGame;
+      if (!g || !g.running || !state.running) return;
+      if (act === 'left') { if (g.move(-1)) Sound.move(); g.dasDir = -1; g.dasTimer = 0; g.dasCharged = false; }
+      if (act === 'right') { if (g.move(1)) Sound.move(); g.dasDir = 1; g.dasTimer = 0; g.dasCharged = false; }
+      if (act === 'down') { g.softHeld = true; g.softTimer = 45; g.softDrop(); }
+      if (act === 'rotate') { if (g.rotate(1)) Sound.rotate(); }
+      if (act === 'hold') g.hold();
+      if (act === 'drop') g.hardDrop();
+    };
+    const end = (e) => {
+      e.preventDefault();
+      const g = state.myGame;
+      if (!g) return;
+      if (act === 'left' && g.dasDir === -1) g.dasDir = 0;
+      if (act === 'right' && g.dasDir === 1) g.dasDir = 0;
+      if (act === 'down') { g.softHeld = false; g.softTimer = 0; }
+    };
+    btn.addEventListener('touchstart', start, { passive: false });
+    btn.addEventListener('touchend', end, { passive: false });
+    btn.addEventListener('touchcancel', end, { passive: false });
+    btn.addEventListener('mousedown', start);
+    btn.addEventListener('mouseup', end);
+    btn.addEventListener('mouseleave', end);
+  });
+
+  // Свайпы по доске
+  (() => {
+    let sx = 0, sy = 0, lastMove = 0, moved = false, startT = 0;
+    mainCanvas.addEventListener('touchstart', (e) => {
+      const t = e.touches[0];
+      sx = t.clientX; sy = t.clientY; lastMove = 0; moved = false; startT = Date.now();
+    }, { passive: true });
+    mainCanvas.addEventListener('touchmove', (e) => {
+      const g = state.myGame;
+      if (!g || !g.running) return;
+      const t = e.touches[0];
+      const dx = t.clientX - sx, dy = t.clientY - sy;
+      const cellW = Math.max(22, state.mainBlock || 30);
+      if (Math.abs(dx) > cellW) {
+        const dir = dx > 0 ? 1 : -1;
+        if (g.move(dir)) Sound.move();
+        sx = t.clientX; moved = true;
+      }
+      if (dy > 34) {
+        g.pieceY += 1;
+        if (g.collides(g.pieceMatrix, g.pieceX, g.pieceY)) { g.pieceY -= 1; }
+        sy = t.clientY; moved = true;
+      }
+      e.preventDefault();
+    }, { passive: false });
+    mainCanvas.addEventListener('touchend', () => {
+      const g = state.myGame;
+      if (!g || !g.running) return;
+      if (!moved && Date.now() - startT < 250) { if (g.rotate(1)) Sound.rotate(); }
+    });
+  })();
+
+  /* ---------------- Инициализация ---------------- */
+  function init() {
+    try {
+      const savedName = localStorage.getItem('tetrisDuelName');
+      if (savedName) els.nameInput.value = savedName;
+    } catch (e) {}
+    Stats.render();
+    initCanvases();
+    drawMini(nextCtx, null, state.miniSize);
+    drawMini(holdCtx, null, state.miniSize);
+    els.soundBtn.textContent = Sound.enabled ? '🔊' : '🔇';
+  }
+
+  init();
+})();
