@@ -1186,13 +1186,12 @@
     state.myName = name;
     showScreen('waiting');
     els.waitingText.textContent = 'Ты в очереди. Как только кто-то зайдёт — матч начнётся.';
-    if (!socket.connected) {
-      // ещё подключаемся к брокеру — встанем в очередь сразу после соединения
-      state.pendingSearch = true;
-      setBanner('Подключаемся к игровому серверу…');
-      if (socket.connect) socket.connect();
-      return;
-    }
+    // Встаём в очередь сразу, даже если брокеры ещё не подключились:
+    // знакомство дублируется резервным каналом (textdb.online), так что поиск
+    // работает и при полностью недоступных MQTT-брокерах.
+    state.pendingSearch = true;
+    setBanner('Ищем соперника…');
+    if (socket.connect) socket.connect();
     state.pendingSearch = false;
     socket.emit('findMatch', { name });
   });
@@ -1437,6 +1436,7 @@
       ];
       if (st) {
         lines.push('каналов до брокеров: ' + st.brokers + ' · данные: ' + (st.link === 'p2p' ? 'P2P напрямую' : 'через брокер'));
+        if (st.signal) lines.push('знакомство: ' + st.signal);
         lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
         lines.push('последнее сообщение: ' + (st.lastRecvAge < 0 ? '—' : st.lastRecvAge + ' мс назад'));
       }

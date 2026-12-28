@@ -184,6 +184,250 @@
       conns.forEach((c) => { if (c.connected) c.client.unsubscribe(topic); });
     }
 
+    /* ---------------- textdb.online: резервный канал знакомства ---------------- */
+    // Публичные MQTT-брокеры в части сетей недоступны или рвут сессии — тогда
+    // игроки вообще не находят друг друга. Рукопожатие (join / host-open /
+    // rtc-offer / rtc-answer / start / final / rematch / bye) дублируем через
+    // простое текстовое хранилище textdb.online: у каждой стороны своя ячейка,
+    // запись — POST /update (форма), чтение — GET /<key>. Канал нужен только для
+    // знакомства: игровые данные дальше идут напрямую по P2P (или через брокеры).
+    const TDB_HTTP = 'https://textdb.online';
+    const TDB_NS = 'tduel1v1v23';
+    const TDB_KEEP = 14;           // сколько последних сообщений держим в ячейке
+    const TDB_POLL_MS = 900;       // опрос, пока P2P не поднялся
+    const TDB_POLL_IDLE_MS = 3000; // опрос после установления P2P
+    const TDB_FRESH_MS = 300000;   // сообщения старше 5 минут игнорируем
+    let mbRoom = null;
+    let mbSlot = null;      // моя ячейка (h — хост, g — гость)
+    let mbPeerSlot = null;  // ячейка соперника
+    let mbOut = [];         // последние отправленные сообщения
+    let mbOutSeq = Date.now();
+    let mbPeerSeq = 0;
+    let mbTimer = null;
+    let mbWriting = false;
+    let mbDirty = false;
+    let mbClosed = true;
+    let mbWrites = 0;
+    let mbSince = 0; // сообщения, опубликованные раньше этого момента, — из прошлой игры
+
+    function mbKey(room, slot) {
+      const clean = String(room || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      return (TDB_NS + slot + clean).slice(0, 60);
+    }
+
+    function mbStart(room) {
+      mbStop();
+      if (!room) return;
+      mbRoom = room;
+      mbSlot = mbKey(room, isHost ? 'h' : 'g');
+      mbPeerSlot = mbKey(room, isHost ? 'g' : 'h');
+      mbOut = [];
+      mbOutSeq = Date.now();
+      mbPeerSeq = 0;
+      mbWrites = 0;
+      mbSince = Date.now() - 20000;
+      mbClosed = false;
+      mbPoll();
+      mbSchedule();
+    }
+
+    function mbStop() {
+      mbClosed = true;
+      clearTimeout(mbTimer);
+      mbTimer = null;
+      mbRoom = null;
+      mbSlot = null;
+      mbPeerSlot = null;
+      mbOut = [];
+      mbPeerSeq = 0;
+    }
+
+    function mbSchedule() {
+      clearTimeout(mbTimer);
+      if (mbClosed) return;
+      mbTimer = setTimeout(() => { mbPoll(); mbSchedule(); }, p2pReady ? TDB_POLL_IDLE_MS : TDB_POLL_MS);
+    }
+
+    // добавляем сообщение в свою ячейку и перезаписываем её целиком
+    function mbPublish(obj) {
+      if (mbClosed || !mbSlot) return;
+      if (p2pReady) mbOut = mbOut.filter((m) => m.t !== 'rtc-offer' && m.t !== 'rtc-answer');
+      mbOutSeq += 1;
+      mbOut.push(Object.assign({ id: myId, mid: rid(8), ts: Date.now(), seq: mbOutSeq }, obj));
+      if (mbOut.length > TDB_KEEP) mbOut = mbOut.slice(-TDB_KEEP);
+      mbFlush();
+    }
+
+    function mbFlush() {
+      if (mbClosed || !mbSlot) return;
+      if (mbWriting) { mbDirty = true; return; }
+      mbWriting = true;
+      const key = mbSlot;
+      const value = JSON.stringify(mbOut);
+      let req;
+      try {
+        req = fetch(TDB_HTTP + '/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          body: 'key=' + encodeURIComponent(key) + '&value=' + encodeURIComponent(value),
+          cache: 'no-store',
+          keepalive: true,
+        });
+      } catch (e) {
+        mbWriting = false;
+        return;
+      }
+      req.then((r) => { if (r.ok) { net.stats.sent++; mbWrites++; } })
+        .catch(() => {})
+        .then(() => {
+          mbWriting = false;
+          if (mbDirty) { mbDirty = false; mbFlush(); }
+        });
+    }
+
+    function mbPoll() {
+      if (mbClosed || !mbPeerSlot) return;
+      const key = mbPeerSlot;
+      let req;
+      try {
+        req = fetch(TDB_HTTP + '/' + encodeURIComponent(key), { cache: 'no-store' });
+      } catch (e) { return; }
+      req.then((r) => (r.ok ? r.text() : ''))
+        .then((txt) => {
+          if (!txt || mbClosed || mbPeerSlot !== key) return;
+          let arr;
+          try { arr = JSON.parse(txt); } catch (e) { return; }
+          if (!Array.isArray(arr)) return;
+          arr.forEach((m) => {
+            if (!m || typeof m !== 'object') return;
+            const seq = typeof m.seq === 'number' ? m.seq : 0;
+            if (seq) {
+              if (seq <= mbPeerSeq) return;
+              mbPeerSeq = seq;
+            }
+            if (m.ts && Date.now() - m.ts > TDB_FRESH_MS) return;
+            if (m.ts && m.ts < mbSince) return;
+            if (m.mid) {
+              if (seenMid.has(m.mid)) return;
+              seenMid.add(m.mid);
+            }
+            net.stats.recv++;
+            net.stats.lastRecvAt = Date.now();
+            onRoomMessage(m);
+          });
+        })
+        .catch(() => {});
+    }
+
+    /* ---------------- textdb.online: очередь поиска случайного соперника ---------------- */
+    // Если брокеры легли у обоих игроков, «приветы» очереди тоже не доходят.
+    // Тогда знакомимся через тот же textdb.online: игроки пишут свои объявления
+    // в «окно» (ключ, меняющийся каждые 8 секунд) и читают текущее и прошлое окно.
+    // Правило пары то же, что и в MQTT: комнату создаёт тот, у кого id меньше.
+    const TDBQ_MS = 8000;
+    const TDBQ_POLL_MS = 2000;
+    let mbqOut = [];
+    let mbqSeq = Date.now();
+    let mbqTimer = null;
+    let mbqClosed = true;
+    let mbqSeen = new Set();
+    let mbqStartAt = 0;
+
+    const mbqBucket = () => Math.floor(Date.now() / TDBQ_MS);
+    const mbqKey = (bucket) => TDB_NS + 'q' + bucket;
+
+    function mbqStart() {
+      mbqStop();
+      mbqClosed = false;
+      mbqOut = [];
+      mbqSeq = Date.now();
+      mbqSeen = new Set();
+      mbqStartAt = Date.now();
+      mbqCycle();
+    }
+
+    function mbqStop() {
+      mbqClosed = true;
+      clearTimeout(mbqTimer);
+      mbqTimer = null;
+      mbqOut = [];
+    }
+
+    function mbqAdd(msg) {
+      mbqSeq += 1;
+      mbqOut.push(Object.assign({ id: myId, mid: rid(8), ts: Date.now(), seq: mbqSeq }, msg));
+      if (mbqOut.length > 6) mbqOut = mbqOut.slice(-6);
+    }
+
+    function mbqPost(windows) {
+      if (mbqClosed || !mbqOut.length) return;
+      const body = JSON.stringify(mbqOut);
+      const now = mbqBucket();
+      const list = windows === 2 ? [now, now - 1] : [now];
+      list.forEach((bk) => {
+        try {
+          fetch(TDB_HTTP + '/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+            body: 'key=' + encodeURIComponent(mbqKey(bk)) + '&value=' + encodeURIComponent(body),
+            cache: 'no-store',
+          }).catch(() => {});
+        } catch (e) {}
+      });
+    }
+
+    function mbqCycle() {
+      if (mbqClosed) return;
+      const bks = [mbqBucket(), mbqBucket() - 1];
+      const reads = bks.map((bk) => {
+        try {
+          return fetch(TDB_HTTP + '/' + encodeURIComponent(mbqKey(bk)), { cache: 'no-store' })
+            .then((r) => (r.ok ? r.text() : ''))
+            .catch(() => '');
+        } catch (e) { return Promise.resolve(''); }
+      });
+      Promise.all(reads).then((texts) => {
+        if (mbqClosed) return;
+        texts.forEach((txt) => {
+          if (!txt) return;
+          let arr;
+          try { arr = JSON.parse(txt); } catch (e) { return; }
+          if (!Array.isArray(arr)) return;
+          arr.forEach(mbqHandle);
+        });
+        if (mbqClosed) return;
+        if (!roomId) mbqAdd({ t: 'hello', name: myName });
+        mbqPost();
+        const delay = Date.now() - mbqStartAt > 180000 ? 5000 : TDBQ_POLL_MS;
+        mbqTimer = setTimeout(mbqCycle, delay);
+      });
+    }
+
+    function mbqHandle(m) {
+      if (mbqClosed || !m || typeof m !== 'object' || m.id === myId) return;
+      if (m.mid) {
+        if (mbqSeen.has(m.mid)) return;
+        mbqSeen.add(m.mid);
+      }
+      if (m.ts && Date.now() - m.ts > 60000) return;
+      if (m.t === 'hello') {
+        if (searching && !invited && !roomId && Date.now() - searchStart > PAIR_DELAY && myId < m.id) {
+          hostRoom({ id: m.id, name: m.name || 'Игрок' });
+        }
+      } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
+        joinRoom(m.room, m.id, m.name || 'Игрок');
+      }
+    }
+
+    // приглашение в созданную комнату: «приветы» из окна убираем, чтобы соперник
+    // не создал параллельную комнату, и кладём приглашение в текущее и прошлое окно
+    function mbqAnnounce(room, toId) {
+      if (mbqClosed) return;
+      mbqOut = mbqOut.filter((m) => m.t !== 'hello');
+      mbqAdd({ t: 'invite', to: toId, name: myName, room });
+      mbqPost(2);
+    }
+
     /* ---------------- прямое P2P-соединение (WebRTC) ---------------- */
     let pc = null, dc = null, p2pReady = false;
     let p2pRetry = null;
@@ -305,6 +549,7 @@
         brokers: conns.filter((c) => c.connected).length,
         room: roomId,
         link: p2pReady ? 'p2p' : 'mqtt',
+        signal: mbSlot ? 'textdb+mqtt' : 'mqtt',
       };
     }
     net.getStats = stats;
@@ -328,6 +573,7 @@
         try { dc.send(payloadFor(obj)); } catch (e) {}
       }
       publish(obj, roomTopic(roomId), 1);
+      mbPublish(obj);
     }
 
     /* ---------------- очередь / поиск ---------------- */
@@ -342,6 +588,7 @@
       const hello = () => publish({ t: 'hello', name: myName }, QUEUE, 0);
       hello();
       helloTimer = setInterval(hello, HELLO_MS);
+      mbqStart();
     }
 
     function stopSearch() {
@@ -380,7 +627,9 @@
       oppName = other.name;
       subscribeTopic(roomTopic(roomId), 1);
       unsubscribeTopic(QUEUE);
+      mbStart(roomId);
       publish({ t: 'invite', to: other.id, name: myName, room: roomId }, QUEUE, 0);
+      mbqAnnounce(roomId, other.id);
       publishCtrl({ t: 'join', name: myName });
       stopSearch();
     }
@@ -393,6 +642,8 @@
       oppName = hostName;
       subscribeTopic(roomTopic(roomId), 1);
       unsubscribeTopic(QUEUE);
+      mbqStop();
+      mbStart(roomId);
       publishCtrl({ t: 'join', name: myName });
     }
 
@@ -405,6 +656,7 @@
       oppId = null;
       oppName = 'Друг';
       subscribeTopic(roomTopic(roomId), 1);
+      mbStart(roomId);
       publishCtrl({ t: 'host-open', name: myName });
       fire('netStatus', { text: 'Комната ' + String(code).toUpperCase() + ' — ждём второго игрока' });
       const ping = setInterval(() => {
@@ -422,6 +674,7 @@
       oppId = null;
       oppName = 'Друг';
       subscribeTopic(roomTopic(roomId), 1);
+      mbStart(roomId);
       publishCtrl({ t: 'join', name: myName });
       fire('netStatus', { text: 'Комната ' + String(code).toUpperCase() + ' — подключаемся…' });
       const ping = setInterval(() => {
@@ -495,6 +748,7 @@
     function applyStart(at, duration) {
       if (inMatch && !ended) return;
       stopSearch();
+      mbqStop();
       ended = false;
       inMatch = true;
       finalOpp = null;
@@ -587,6 +841,8 @@
     function resetRoom() {
       clearInterval(hbTimer); clearInterval(silenceTimer); clearInterval(timeEndTimer);
       closeP2P();
+      mbStop();
+      mbqStop();
       if (roomId) unsubscribeTopic(roomTopic(roomId));
       roomId = null;
       oppId = null;
