@@ -124,7 +124,7 @@
         updateStatus();
         // после (пере)подключения заново подписываемся на всё нужное
         desiredTopics.forEach((qos, topic) => client.subscribe(topic, { qos }));
-        if (inMatch && !ended) publishOne(conn, { t: 'hb' });
+        if (inMatch && !ended) publishOne(conn, envelope({ t: 'hb' }));
       });
 
       client.on('message', (topic, payload) => {
@@ -170,7 +170,7 @@
         fire('connect', {});
       } else if (!alive.length && wasConnected) {
         wasConnected = false;
-        if (!p2pReady) fire('connect_error', {});
+        if (!p2pReady && !mbSlot) fire('connect_error', {});
       }
     }
     let wasConnected = false;
@@ -196,6 +196,8 @@
     const TDB_KEEP = 14;           // сколько последних сообщений держим в ячейке
     const TDB_POLL_MS = 900;       // опрос, пока P2P не поднялся
     const TDB_POLL_IDLE_MS = 3000; // опрос после установления P2P
+    const TDB_POLL_LIVE_MS = 1200; // опрос, когда P2P не поднялся и ходы идут через резерв
+    const TDB_STATE_MS = 1200;     // как часто дублируем своё состояние в резервный канал
     const TDB_FRESH_MS = 300000;   // сообщения старше 5 минут игнорируем
     let mbRoom = null;
     let mbSlot = null;      // моя ячейка (h — хост, g — гость)
@@ -209,6 +211,8 @@
     let mbClosed = true;
     let mbWrites = 0;
     let mbSince = 0; // сообщения, опубликованные раньше этого момента, — из прошлой игры
+    let mbLastStateSentAt = 0;
+    let mbLastPeerStateAt = 0;
 
     function mbKey(room, slot) {
       const clean = String(room || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
@@ -226,6 +230,8 @@
       mbPeerSeq = 0;
       mbWrites = 0;
       mbSince = Date.now() - 20000;
+      mbLastStateSentAt = 0;
+      mbLastPeerStateAt = 0;
       mbClosed = false;
       mbPoll();
       mbSchedule();
@@ -242,18 +248,27 @@
       mbPeerSeq = 0;
     }
 
+    function mbPollDelay() {
+      if (p2pReady) return TDB_POLL_IDLE_MS;
+      if (inMatch && !ended) return TDB_POLL_LIVE_MS;
+      return TDB_POLL_MS;
+    }
+
     function mbSchedule() {
       clearTimeout(mbTimer);
       if (mbClosed) return;
-      mbTimer = setTimeout(() => { mbPoll(); mbSchedule(); }, p2pReady ? TDB_POLL_IDLE_MS : TDB_POLL_MS);
+      mbTimer = setTimeout(() => { mbPoll(); mbSchedule(); }, mbPollDelay());
     }
 
     // добавляем сообщение в свою ячейку и перезаписываем её целиком
     function mbPublish(obj) {
       if (mbClosed || !mbSlot) return;
       if (p2pReady) mbOut = mbOut.filter((m) => m.t !== 'rtc-offer' && m.t !== 'rtc-answer');
+      if (obj && obj.t === 'state') mbOut = mbOut.filter((m) => m.t !== 'state');
       mbOutSeq += 1;
-      mbOut.push(Object.assign({ id: myId, mid: rid(8), ts: Date.now(), seq: mbOutSeq }, obj));
+      const env = obj && obj.mid ? Object.assign({}, obj) : Object.assign({ id: myId, mid: rid(8), ts: Date.now() }, obj);
+      env.seq = mbOutSeq;
+      mbOut.push(env);
       if (mbOut.length > TDB_KEEP) mbOut = mbOut.slice(-TDB_KEEP);
       mbFlush();
     }
@@ -285,6 +300,16 @@
         });
     }
 
+    // Когда прямой канал не поднялся (а брокеры у игроков могут быть разные),
+    // дублируем состояние своей игры в резервный канал — реже, чем по P2P.
+    function mbRelayState(env) {
+      if (mbClosed || !mbSlot || p2pReady || !inMatch || ended) return;
+      const now = Date.now();
+      if (now - mbLastStateSentAt < TDB_STATE_MS) return;
+      mbLastStateSentAt = now;
+      mbPublish(env);
+    }
+
     function mbPoll() {
       if (mbClosed || !mbPeerSlot) return;
       const key = mbPeerSlot;
@@ -311,6 +336,7 @@
               if (seenMid.has(m.mid)) return;
               seenMid.add(m.mid);
             }
+            if (m.t === 'state') mbLastPeerStateAt = Date.now();
             net.stats.recv++;
             net.stats.lastRecvAt = Date.now();
             onRoomMessage(m);
@@ -498,6 +524,8 @@
         pc = new RTCPeerConnection({
           iceServers: [
             { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+            { urls: 'stun:stun.cloudflare.com:3478' },
             { urls: 'stun:global.stun.twilio.com:3478' },
           ],
         });
@@ -548,32 +576,46 @@
         lastRecvAge: net.stats.lastRecvAt ? Date.now() - net.stats.lastRecvAt : -1,
         brokers: conns.filter((c) => c.connected).length,
         room: roomId,
-        link: p2pReady ? 'p2p' : 'mqtt',
+        link: p2pReady ? 'p2p' : (mbLastPeerStateAt && Date.now() - mbLastPeerStateAt < 8000 ? 'mail' : 'mqtt'),
         signal: mbSlot ? 'textdb+mqtt' : 'mqtt',
       };
     }
     net.getStats = stats;
 
-    function payloadFor(obj) {
-      return JSON.stringify(Object.assign({ id: myId, mid: rid(8), ts: Date.now() }, obj));
+    // Один и тот же конверт (id + mid + ts) уходит во все каналы: во все брокеры,
+    // в P2P и в резервный канал. Иначе на каждый канал получался свой mid, дубли
+    // не отсекались, и на один оффер гость отвечал несколько раз — P2P ломался.
+    function envelope(obj) {
+      return Object.assign({}, obj, { id: myId, mid: rid(8), ts: Date.now() });
     }
-    function publishOne(conn, obj, topic, qos) {
+    function payloadFor(obj) {
+      return JSON.stringify(envelope(obj));
+    }
+    function publishOne(conn, env) {
       if (!conn.connected) return;
       net.stats.sent++;
-      conn.client.publish(topic || roomTopic(roomId), payloadFor(obj), { qos: qos || 0 });
+      conn.client.publish(roomTopic(roomId), JSON.stringify(env), { qos: 1 });
     }
-    // публикуем во все брокеры сразу
+    // публикуем во все брокеры сразу; возвращаем конверт, чтобы им же воспользовались
+    // остальные каналы
     function publish(obj, topic, qos) {
-      conns.forEach((c) => publishOne(c, obj, topic, qos));
+      const env = obj && obj.mid ? obj : envelope(obj);
+      conns.forEach((c) => {
+        if (!c.connected) return;
+        net.stats.sent++;
+        c.client.publish(topic || roomTopic(roomId), JSON.stringify(env), { qos: qos || 0 });
+      });
+      return env;
     }
     // Служебные сообщения (старт, конец матча, реванш, выход) отправляем и по P2P,
-    // и через брокеры — что дойдёт первым, дубли отсекаются по mid.
+    // и через брокеры, и через резервный канал — что дойдёт первым, дубли отсекаются по mid.
     function publishCtrl(obj) {
+      const env = obj && obj.mid ? obj : envelope(obj);
       if (p2pReady && dc && dc.readyState === 'open') {
-        try { dc.send(payloadFor(obj)); } catch (e) {}
+        try { dc.send(JSON.stringify(env)); } catch (e) {}
       }
-      publish(obj, roomTopic(roomId), 1);
-      mbPublish(obj);
+      publish(env, roomTopic(roomId), 1);
+      mbPublish(env);
     }
 
     /* ---------------- очередь / поиск ---------------- */
@@ -879,11 +921,12 @@
           const now = Date.now();
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
-          const msg = { t: 'state', board: data.board, piece: data.piece, score: data.score, lines: data.lines, level: data.level };
+          const env = envelope({ t: 'state', board: data.board, piece: data.piece, score: data.score, lines: data.lines, level: data.level });
           if (p2pReady && dc && dc.readyState === 'open') {
-            try { dc.send(payloadFor(msg)); } catch (e) { publish(msg, roomTopic(roomId), 0); }
+            try { dc.send(JSON.stringify(env)); } catch (e) { publish(env, roomTopic(roomId), 0); }
           } else {
-            publish(msg, roomTopic(roomId), 0);
+            publish(env, roomTopic(roomId), 0);
+            mbRelayState(env);
           }
           break;
         }
