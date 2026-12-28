@@ -34,7 +34,16 @@
         <input id="nameInput" type="text" maxlength="20" placeholder="Например, TetrisPro" autocomplete="off">
         <button id="onlineBtn" class="btn btn-primary btn-big">⚔️ Играть 1 на 1 онлайн</button>
         <button id="botBtn" class="btn btn-secondary btn-big">🤖 Тренировка против бота</button>
-        <p class="hint">Онлайн-режим: заходишь, жмёшь кнопку — и тебя сразу ставят против случайного соперника.</p>
+        <p class="hint">Онлайн-режим: жмёшь кнопку — и тебя ставят против случайного соперника из очереди.</p>
+
+        <div class="code-block">
+          <label class="field-label" for="codeInput">Играть с другом по коду</label>
+          <div class="code-row">
+            <input id="codeInput" type="text" maxlength="8" placeholder="КОД" autocomplete="off" spellcheck="false">
+            <button id="joinCodeBtn" class="btn btn-secondary">Войти</button>
+          </div>
+          <button id="createCodeBtn" class="btn btn-secondary btn-small">Создать комнату и получить код</button>
+        </div>
         <div class="stats-row">
           <div class="stat"><span id="statWins">0</span><small>побед</small></div>
           <div class="stat"><span id="statLosses">0</span><small>поражений</small></div>

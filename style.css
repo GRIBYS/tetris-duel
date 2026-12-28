@@ -234,3 +234,15 @@ kbd {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .net-banner.info { background: #16324a; color: #cfe9ff; border-bottom-color: rgba(34,211,238,.4); }
+
+.code-block { margin-top: 18px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,.09); }
+.code-row { display: flex; gap: 8px; }
+.code-row input {
+  flex: 1; min-width: 0; padding: 12px 14px; font-size: 16px; border-radius: 12px;
+  border: 1px solid rgba(255,255,255,.14); background: #0d1426; color: var(--text); outline: none;
+  text-transform: uppercase; letter-spacing: 2px; font-weight: 800;
+}
+.code-row input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(34,211,238,.18); }
+.code-row .btn { width: auto; flex: 0 0 auto; padding: 12px 18px; }
+#createCodeBtn { margin-top: 10px; }
+#waitingText b { color: var(--accent); letter-spacing: 2px; font-size: 20px; }

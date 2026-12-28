@@ -579,6 +579,7 @@
     resYouLines: $('resYouLines'), resOppLines: $('resOppLines'),
     rematchBtn: $('rematchBtn'), toLobbyBtn: $('toLobbyBtn'), rematchHint: $('rematchHint'),
     statWins: $('statWins'), statLosses: $('statLosses'), statBest: $('statBest'),
+    codeInput: $('codeInput'), joinCodeBtn: $('joinCodeBtn'), createCodeBtn: $('createCodeBtn'),
   };
 
   const state = {
@@ -601,6 +602,7 @@
     lastSend: 0,
     rematchSent: false,
     resultShown: false,
+    pendingRoom: null,
   };
 
   /* ------- Статистика в localStorage ------- */
@@ -1038,6 +1040,11 @@
       state.pendingSearch = false;
       socket.emit('findMatch', { name: state.myName });
     }
+    if (state.pendingRoom) {
+      const pr = state.pendingRoom;
+      state.pendingRoom = null;
+      socket.emit(pr.type === 'host' ? 'hostCode' : 'joinCode', { code: pr.code, name: pr.name || state.myName });
+    }
   });
 
   socket.on('netStatus', (data) => {
@@ -1053,6 +1060,28 @@
     if (state.mode !== 'online') {
       setBanner('Соединение с сервером потеряно, переподключаемся…');
     }
+  });
+
+  socket.on('queueSize', (data) => {
+    if (state.pendingRoom || !state.mode) return;
+    if (!els.screens.waiting.classList.contains('active')) return;
+    const n = (data && data.count) || 0;
+    if (n > 0) {
+      els.waitingText.textContent = 'В очереди ещё ' + n + ' игрок(а). Сейчас сведём вас в матч.';
+    } else {
+      els.waitingText.textContent = 'Пока в очереди никого нет. Открой вторую вкладку для проверки или создай комнату по коду и позови друга.';
+    }
+  });
+
+  socket.on('codeWaiting', (data) => {
+    els.waitingText.innerHTML = 'Комната <b>' + String(data.code).toUpperCase() + '</b> создана. Отправь код другу — пусть введёт его в поле «Играть с другом по коду» и нажмёт «Войти».';
+  });
+
+  socket.on('codeError', (data) => {
+    state.pendingRoom = null;
+    state.mode = null;
+    setBanner((data && data.message) || 'Не удалось подключиться к комнате');
+    showScreen('lobby');
   });
 
   socket.on('onlineCount', (n) => {
@@ -1146,11 +1175,59 @@
 
   els.cancelQueueBtn.addEventListener('click', () => {
     state.pendingSearch = false;
+    state.pendingRoom = null;
     socket.emit('cancelQueue');
     socket.emit('leaveRoom');
     state.roomId = null;
     state.mode = null;
     showScreen('lobby');
+  });
+
+  function genCode() {
+    const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let c = '';
+    for (let i = 0; i < 5; i++) c += abc[Math.floor(Math.random() * abc.length)];
+    return c;
+  }
+
+  els.createCodeBtn.addEventListener('click', () => {
+    Sound.init();
+    const name = safeName();
+    const code = genCode();
+    state.myName = name;
+    state.mode = 'online';
+    els.codeInput.value = code;
+    showScreen('waiting');
+    els.waitingText.innerHTML = 'Комната <b>' + code + '</b> создана. Отправь код другу — пусть введёт его в поле «Играть с другом по коду» и нажмёт «Войти».';
+    if (socket.connected) {
+      socket.emit('hostCode', { code: code, name: name });
+    } else {
+      state.pendingRoom = { type: 'host', code: code, name: name };
+      setBanner('Подключаемся к игровому серверу…');
+      if (socket.connect) socket.connect();
+    }
+  });
+
+  els.joinCodeBtn.addEventListener('click', () => {
+    Sound.init();
+    const name = safeName();
+    const code = (els.codeInput.value || '').trim().toUpperCase();
+    if (code.length < 4) {
+      setBanner('Введи код комнаты — 4–8 символов (например, 7KQ2M).');
+      els.codeInput.focus();
+      return;
+    }
+    state.myName = name;
+    state.mode = 'online';
+    showScreen('waiting');
+    els.waitingText.textContent = 'Подключаемся к комнате ' + code + '…';
+    if (socket.connected) {
+      socket.emit('joinCode', { code: code, name: name });
+    } else {
+      state.pendingRoom = { type: 'join', code: code, name: name };
+      setBanner('Подключаемся к игровому серверу…');
+      if (socket.connect) socket.connect();
+    }
   });
 
   els.botBtn.addEventListener('click', () => {

@@ -89,6 +89,7 @@
     let attempt = 0;
     let dropCount = 0;
     let connectTimer = null;
+    let downTimer = null;
 
     function setStatus(text) {
       if (statusText === text) return;
@@ -141,6 +142,7 @@
 
       c.on('connect', () => {
         clearTimeout(connectTimer);
+        clearTimeout(downTimer);
         net.connected = true;
         everConnected = true;
         dropCount = 0;
@@ -178,7 +180,9 @@
         net.connected = false;
         dropCount++;
         setStatus('Связь с брокером ' + b.label + ' потеряна, переподключаемся…');
-        fire('connect_error', {});
+        // красный баннер показываем только если связи нет дольше 2.5 с
+        clearTimeout(downTimer);
+        downTimer = setTimeout(() => { if (!net.connected) fire('connect_error', {}); }, 2500);
         if (dropCount <= 1) {
           brokerIdx = idx;                 // сначала пробуем тот же брокер
           setTimeout(openBroker, 800);
@@ -237,6 +241,47 @@
     }
     setInterval(() => { if (searching) updateOnlineCount(); }, 2500);
 
+    // сколько живых игроков ждут в очереди (по hello-сообщениям за последние 3 с)
+    setInterval(() => {
+      if (!searching) return;
+      const now = Date.now();
+      let count = 0;
+      for (const [id, ts] of recentHellos) {
+        if (now - ts < 3000 && id !== myId) count++;
+      }
+      fire('queueSize', { count, roomId });
+    }, 1000);
+
+    function hostCodeRoom(code, name) {
+      myName = name || myName;
+      stopSearch();
+      resetRoom();
+      roomId = 'code-' + String(code).toLowerCase();
+      isHost = true;
+      oppId = null;
+      oppName = 'Друг';
+      setStatus('Комната ' + String(code).toUpperCase() + ' — ждём второго игрока');
+      if (!client || !client.connected) return;
+      client.subscribe(roomTopic(roomId), { qos: 1 }, () => {
+        publishCtrl({ t: 'host-open', name: myName });
+      });
+    }
+
+    function joinCodeRoom(code, name) {
+      myName = name || myName;
+      stopSearch();
+      resetRoom();
+      roomId = 'code-' + String(code).toLowerCase();
+      isHost = false;
+      oppId = null;
+      oppName = 'Друг';
+      setStatus('Комната ' + String(code).toUpperCase() + ' — подключаемся…');
+      if (!client || !client.connected) return;
+      client.subscribe(roomTopic(roomId), { qos: 1 }, () => {
+        publishCtrl({ t: 'join', name: myName });
+      });
+    }
+
     function onQueueMessage(m) {
       if (!m || !m.id || m.id === myId) return;
       if (m.t === 'hello') {
@@ -290,6 +335,7 @@
           });
         }
       } else if (m.t === 'start') {
+        if (m.name) oppName = m.name;
         applyStart(m.at, m.duration || 180000);
       } else if (m.t === 'state') {
         if (!inMatch || ended) return;
@@ -324,7 +370,7 @@
       pendingStart = setTimeout(() => {
         pendingStart = null;
         const at = Date.now() + 1600;
-        publishCtrl({ t: 'start', at, duration: 180000 });
+        publishCtrl({ t: 'start', at, duration: 180000, name: myName });
         applyStart(at, 180000);
       }, delay);
     }
@@ -431,6 +477,12 @@
           break;
         case 'joinRoom':
           /* в MQTT-режиме комнатой управляет транспорт */
+          break;
+        case 'hostCode':
+          hostCodeRoom(data.code, data.name);
+          break;
+        case 'joinCode':
+          joinCodeRoom(data.code, data.name);
           break;
         case 'gameState': {
           if (!inMatch || ended) return;
