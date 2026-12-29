@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.7">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.8">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,9 +532,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.7" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.8" title="">·</span></footer>
 
-<script src="config.js?v2.7.7"></script>
+<script src="config.js?v2.7.8"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1051,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.7.7';
+  window.__netBuild = 'v2.7.8';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1458,6 +1458,11 @@ safe-buffer/index.js:
 
     function checkStall() {
       if (!inMatch || ended) return;
+      // канал «открыт», но по нему давно ничего не приходило — он мёртвый
+      if (p2pReady) {
+        const base = lastP2PAt || matchStartedAt;
+        if (Date.now() - base > 5000) { p2pReady = false; p2pSuspect = true; }
+      }
       if (dataStalled()) p2pSuspect = true;
       // страховка: даже если цепочка отправки состояния почему-то не сработала,
       // соперник всё равно получит свежие данные через резервный канал
@@ -1533,7 +1538,6 @@ safe-buffer/index.js:
     // дублируем состояние своей игры в резервный канал — реже, чем по P2P.
     function mbRelayState(env, force) {
       if (mbClosed || !mbSlot || ended) return;
-      if (p2pReady && !force && !p2pSuspect) return;
       const now = Date.now();
       if (now - mbLastStateSentAt < TDB_STATE_MS) return;
       mbLastStateSentAt = now;
@@ -1700,6 +1704,7 @@ safe-buffer/index.js:
 
     /* ---------------- прямое P2P-соединение (WebRTC) ---------------- */
     let pc = null, dc = null, p2pReady = false;
+    let lastP2PAt = 0;
     let p2pRetry = null;
     let p2pAttempts = 0;
 
@@ -1745,7 +1750,7 @@ safe-buffer/index.js:
           seenMid.add(m.mid);
           if (seenMid.size > 600) seenMid.clear();
         }
-        if (m && m.t === 'state') lastStateVia = 'p2p';
+        if (m && m.t === 'state') { lastStateVia = 'p2p'; lastP2PAt = Date.now(); }
         net.stats.recv++;
         net.stats.lastRecvAt = Date.now();
         onRoomMessage(m);
@@ -2178,8 +2183,11 @@ safe-buffer/index.js:
       matchEnd = at + duration;
       lastSeen = Date.now();
       lastOppStateAt = 0;
+      lastP2PAt = 0;
       lastStateVia = '';
       p2pSuspect = false;
+      lastRecover = 0;
+      recoveries = 0;
       lastStateEnv = null;
       matchStartedAt = Date.now() + 1600; // матч начинается после обратного отсчёта
 
@@ -2357,13 +2365,14 @@ safe-buffer/index.js:
           const env = envelope({ t: 'state', board: data.board, piece: data.piece, next: data.next, score: data.score, lines: data.lines, level: data.level, burn: data.burn, trt: data.trt, dead: data.dead });
           lastStateEnv = env;
           checkStall();
+          // Прямой канал — только добавка, а не единственный путь. Бывает, что у одного
+          // игрока P2P «открыт», а у другого канала нет: тогда тот, у кого открыт, слал
+          // всё только в P2P и соперник не получал НИЧЕГО. Поэтому дублируем всегда.
           if (p2pReady && dc && dc.readyState === 'open') {
-            try { dc.send(JSON.stringify(env)); } catch (e) { publish(env, roomTopic(roomId), 0); }
+            try { dc.send(JSON.stringify(env)); } catch (e) {}
           }
-          if (!p2pReady || p2pSuspect) {
-            publish(env, roomTopic(roomId), 0);
-            mbRelayState(env);
-          }
+          publish(env, roomTopic(roomId), 0);
+          mbRelayState(env);
           break;
         }
         case 'topOut':
@@ -2407,7 +2416,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.7.7';
+  window.__appBuild = 'v2.7.8';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
