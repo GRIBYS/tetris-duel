@@ -2,10 +2,17 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.4.3';
+  window.__appBuild = 'v2.5.0';
 
   const COLS = 10, ROWS = 20;
-  const MATCH_DURATION_DEFAULT = 3 * 60 * 1000;
+  // Времени в матче нет: он идёт до первого переполненного стакана.
+  const MATCH_DURATION_DEFAULT = 24 * 60 * 60 * 1000;
+
+  // Классические (NES) очки: 40 / 100 / 300 / 1200, каждый раз × (уровень + 1)
+  const NES_CLEAR_SCORE = { 1: 40, 2: 100, 3: 300, 4: 1200 };
+  // Кадры на одну клетку падения по уровням (60 Гц) — как в NES: 0 -> 28 -> 19 уровень
+  const NES_GRAVITY_FRAMES = [48,43,38,33,28,23,18,13,8,6,5,5,5,4,4,4,3,3,3,2,2,2,2,2,2,2,2,2,2,1];
+  const MAX_LEVEL = NES_GRAVITY_FRAMES.length - 1;
 
   const COLORS = {
     0: 'rgba(255,255,255,0.035)',
@@ -109,12 +116,12 @@
       this.board = emptyBoard();
       this.score = 0;
       this.lines = 0;
-      this.level = 1;
+      this.level = 0;
+      this.burn = 0;        // «сожжено» линий с последнего тетриса (BRN)
+      this.lastGain = 0;
       this.combo = -1;
       this.bag = [];
       this.queue = [];
-      this.holdPiece = null;
-      this.holdUsed = false;
       this.piece = null;
       this.pieceX = 0;
       this.pieceY = 0;
@@ -143,12 +150,12 @@
       this.board = emptyBoard();
       this.score = 0;
       this.lines = 0;
-      this.level = 1;
+      this.level = 0;
+      this.burn = 0;        // «сожжено» линий с последнего тетриса (BRN)
+      this.lastGain = 0;
       this.combo = -1;
       this.bag = [];
       this.queue = [];
-      this.holdPiece = null;
-      this.holdUsed = false;
       this.dropAcc = 0;
       this.lockTimer = 0;
       this.lockResets = 0;
@@ -183,7 +190,6 @@
       this.lockTimer = 0;
       this.lockResets = 0;
       this.dropAcc = 0;
-      this.holdUsed = false;
       this.botTarget = null;
 
       if (this.collides(this.pieceMatrix, this.pieceX, this.pieceY)) {
@@ -271,20 +277,6 @@
       this.lockPiece();
     }
 
-    hold() {
-      if (!this.running || this.dead || this.holdUsed || !this.pieceMatrix) return;
-      const cur = this.pieceKey;
-      if (this.holdPiece) {
-        const h = this.holdPiece;
-        this.holdPiece = cur;
-        this.spawn(h);
-      } else {
-        this.holdPiece = cur;
-        this.spawn();
-      }
-      this.holdUsed = true;
-    }
-
     ghostY() {
       let y = this.pieceY;
       while (!this.collides(this.pieceMatrix, this.pieceX, y + 1)) y++;
@@ -319,13 +311,14 @@
       }
       if (cleared > 0) {
         this.combo++;
-        const baseTable = {1: 100, 2: 300, 3: 500, 4: 800};
-        let gain = (baseTable[cleared] || 0) * this.level;
-        if (this.combo > 0) gain += 50 * this.combo * this.level;
+        const gain = (NES_CLEAR_SCORE[cleared] || 0) * (this.level + 1);
+        this.lastGain = gain;
         this.score += gain;
         this.lines += cleared;
-        const newLevel = Math.floor(this.lines / LEVEL_LINES) + 1;
-        if (newLevel !== this.level) this.level = newLevel;
+        // BRN: линии, сожжённые одиночками/двойками/тройками с последнего тетриса
+        this.burn = cleared === 4 ? 0 : this.burn + cleared;
+        // каждые 10 линий — новый уровень и более быстрое падение
+        this.level = Math.min(MAX_LEVEL, Math.floor(this.lines / LEVEL_LINES));
         this.onLineClear(cleared, this.combo);
         this.onScoreChange(this.score);
         Sound.clear(cleared);
@@ -344,7 +337,8 @@
     }
 
     gravityInterval() {
-      return Math.max(70, 850 - (this.level - 1) * 65);
+      const lv = Math.max(0, Math.min(MAX_LEVEL, this.level | 0));
+      return Math.max(16, Math.round(NES_GRAVITY_FRAMES[lv] * (1000 / 60)));
     }
 
     update(dt) {
@@ -565,17 +559,16 @@
     botBtn: $('botBtn'),
     cancelQueueBtn: $('cancelQueueBtn'),
     waitingText: $('waitingText'),
-    onlineCount: $('onlineCount'),
     soundBtn: $('soundBtn'),
     // game
     youName: $('youName'), oppName: $('oppName'),
     youScore: $('youScore'), oppScore: $('oppScore'),
-    timerText: $('timerText'),
-    myScore: $('myScore'), myLines: $('myLines'), myLevel: $('myLevel'), myCombo: $('myCombo'),
-    oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppTitle: $('oppTitle'),
+    youDelta: $('youDelta'), oppDelta: $('oppDelta'),
+    myLines: $('myLines'), myLevel: $('myLevel'), myBurn: $('myBurn'),
+    oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppBurn: $('oppBurn'),
     leaveBtn: $('leaveBtn'),
     // result
-    resultEmoji: $('resultEmoji'), resultTitle: $('resultTitle'), resultReason: $('resultReason'),
+    resultTitle: $('resultTitle'), resultReason: $('resultReason'),
     resYouName: $('resYouName'), resOppName: $('resOppName'),
     resYouScore: $('resYouScore'), resOppScore: $('resOppScore'),
     resYouLines: $('resYouLines'), resOppLines: $('resOppLines'),
@@ -592,7 +585,9 @@
     oppPiece: null,
     oppScore: 0,
     oppLines: 0,
-    oppLevel: 1,
+    oppLevel: 0,
+    oppBurn: 0,
+    oppNext: null,
     oppName: 'Соперник',
     myName: 'Вы',
     myId: null,
@@ -651,7 +646,7 @@
   const mainCanvas = $('mainCanvas');
   const oppCanvas = $('oppCanvas');
   const nextCanvas = $('nextCanvas');
-  const holdCanvas = $('holdCanvas');
+  const oppNextCanvas = $('oppNextCanvas');
 
   function setupCanvas(canvas, w, h) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -664,22 +659,25 @@
     return ctx;
   }
 
-  let mainCtx, oppCtx, nextCtx, holdCtx;
+  let mainCtx, oppCtx, nextCtx, oppNextCtx;
   const MAIN_BLOCK = 30;
 
+  // Оба стакана одинаковые, как на турнирных трансляциях: слева мой, справа соперника.
   function computeSizes() {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    if (w >= 900) return { main: 300, opp: 150, mini: 96 };
-    if (w >= 560) {
-      const main = Math.max(190, Math.min(280, Math.floor(w * 0.42)));
-      return { main, opp: Math.round(main * 0.46), mini: 70 };
-    }
-    // телефон: доска должна целиком влезть по высоте
-    let main = Math.min(260, Math.floor(w * 0.54));
-    const budget = h - 330; // шапка + матч-бар + панели + кнопки
-    if (budget > 200) main = Math.min(main, Math.floor(budget / 2));
-    return { main, opp: Math.round(main * 0.38), mini: 54 };
+    const narrow = w < 720;
+    const statsW = narrow ? 58 : 122;      // колонка SCORE / NEXT / LINE
+    const vsW = narrow ? 12 : 42;
+    const availW = Math.min(w - 12, 1080);
+    let cell = Math.floor((availW - 2 * statsW - vsW - 14) / (2 * COLS));
+    cell = Math.max(8, Math.min(30, cell));
+    // по высоте: 20 клеток + место под шапку, LV/BRN и кнопки
+    const byH = Math.floor((h - (narrow ? 250 : 170)) / ROWS);
+    if (byH < cell) cell = Math.max(8, byH);
+    const main = cell * COLS;
+    const mini = Math.max(34, Math.min(statsW - 12, Math.round(main * (narrow ? 0.36 : 0.44))));
+    return { main, cell, mini };
   }
 
   function initCanvases() {
@@ -687,13 +685,12 @@
     const mainW = sizes.main;
     const mainH = mainW * 2;
     mainCtx = setupCanvas(mainCanvas, mainW, mainH);
-    const oppW = sizes.opp;
-    oppCtx = setupCanvas(oppCanvas, oppW, oppW * 2);
+    oppCtx = setupCanvas(oppCanvas, mainW, mainH);
     const miniSize = sizes.mini;
     nextCtx = setupCanvas(nextCanvas, miniSize, miniSize);
-    holdCtx = setupCanvas(holdCanvas, miniSize, miniSize);
+    oppNextCtx = setupCanvas(oppNextCanvas, miniSize, miniSize);
     state.mainBlock = mainW / COLS;
-    state.oppBlock = oppW / COLS;
+    state.oppBlock = mainW / COLS;
     state.miniSize = miniSize;
     if (state.myGame) {
       state.myGame.block = state.mainBlock;
@@ -817,41 +814,52 @@
       state.oppScore = og.score;
       state.oppLines = og.lines;
       state.oppLevel = og.level;
+      state.oppBurn = og.burn;
+      state.oppNext = og.queue[0] || null;
     } else if (state.oppBoard) {
       drawBoard(oppCtx, state.oppBoard, state.oppBlock, oppPiecePos(ts));
     }
 
     updateHUD();
+  }
 
-    // таймер
-    if (state.running && state.matchEnd) {
-      const ms = Math.max(0, state.matchEnd - Date.now());
-      const total = Math.ceil(ms / 1000);
-      const m = Math.floor(total / 60);
-      const s = total % 60;
-      els.timerText.textContent = m + ':' + String(s).padStart(2, '0');
-      const box = els.timerText.parentElement;
-      if (ms < 30000) box.classList.add('danger'); else box.classList.remove('danger');
-      if (ms <= 0) {
-        // время вышло — ждём решения сервера, локально просто останавливаем
-        if (state.mode === 'bot') finishLocal('time');
-      }
+  // цифры как на табло: с ведущими нулями (028800)
+  const lastScore = { you: 0, opp: 0 };
+  const deltaTimers = {};
+
+  function setNum(el, v, digits) {
+    if (!el) return;
+    const txt = String(Math.max(0, v | 0)).padStart(digits, '0');
+    if (el.textContent !== txt) el.textContent = txt;
+  }
+
+  function showDelta(el, v, who) {
+    if (!el) return;
+    const prev = lastScore[who] || 0;
+    if (v > prev) {
+      el.textContent = '+' + String(v - prev).padStart(6, '0');
+      el.classList.add('on');
+      clearTimeout(deltaTimers[who]);
+      deltaTimers[who] = setTimeout(() => el.classList.remove('on'), 1500);
     }
+    lastScore[who] = v;
   }
 
   function updateHUD() {
     const g = state.myGame;
     if (!g) return;
-    els.myScore.textContent = g.score;
-    els.myLines.textContent = g.lines;
-    els.myLevel.textContent = g.level;
-    els.myCombo.textContent = g.combo > 0 ? g.combo + 'x' : '—';
-    els.youScore.textContent = g.score;
-    els.oppScore.textContent = state.oppScore || 0;
-    els.oppLines.textContent = state.oppLines || 0;
-    els.oppLevel.textContent = state.oppLevel || 1;
+    setNum(els.youScore, g.score, 6);
+    setNum(els.myLines, g.lines, 3);
+    setNum(els.myLevel, g.level, 2);
+    setNum(els.myBurn, g.burn, 3);
+    setNum(els.oppScore, state.oppScore || 0, 6);
+    setNum(els.oppLines, state.oppLines || 0, 3);
+    setNum(els.oppLevel, state.oppLevel || 0, 2);
+    setNum(els.oppBurn, state.oppBurn || 0, 3);
+    showDelta(els.youDelta, g.score, 'you');
+    showDelta(els.oppDelta, state.oppScore || 0, 'opp');
     drawMini(nextCtx, g.queue[0], state.miniSize);
-    drawMini(holdCtx, g.holdPiece, state.miniSize);
+    drawMini(oppNextCtx, state.oppNext, state.miniSize);
   }
 
   /* ---------------- Запуск матча ---------------- */
@@ -864,12 +872,12 @@
       ctx: mainCtx,
       onScoreChange: (s) => { Stats.setBest(s); },
       onTopOut: () => {
+        // Матч заканчивается только по переполнению стакана — таймера больше нет.
         if (state.mode === 'online') {
+          if (els.gameNetInfo) els.gameNetInfo.textContent = 'СТАКАН ПЕРЕПОЛНЕН · ЖДЁМ СОПЕРНИКА';
           socket.emit('topOut');
-          state.running = false;
-          stopLoop();
         } else {
-          finishLocal('topout');
+          finishLocal('topout', 'opp');
         }
       },
     });
@@ -883,19 +891,23 @@
     state.myName = myName || 'Вы';
     state.oppScore = 0;
     state.oppLines = 0;
-    state.oppLevel = 1;
+    state.oppLevel = 0;
+    state.oppBurn = 0;
+    state.oppNext = null;
     state.oppBoard = emptyBoard();
     state.oppPiece = null;
     state.oppAnim = null;
     state.oppPieceAt = 0;
-    state.oppPiece = null;
     state.oppGame = null;
     state.resultShown = false;
     state.rematchSent = false;
+    lastScore.you = 0;
+    lastScore.opp = 0;
+    if (els.youDelta) { els.youDelta.textContent = ''; els.youDelta.classList.remove('on'); }
+    if (els.oppDelta) { els.oppDelta.textContent = ''; els.oppDelta.classList.remove('on'); }
 
     els.youName.textContent = state.myName;
     els.oppName.textContent = state.oppName;
-    els.oppTitle.textContent = state.oppName;
     if (els.rematchHint) els.rematchHint.textContent = '';
 
     initCanvases();
@@ -912,8 +924,8 @@
         botDelay: 70,
         ghost: false,
         onTopOut: () => {
-          // бот забил стакан — считаем как победу игрока по топ-ауту? В тренировке просто рестартим бота
-          setTimeout(() => { if (state.running) { bot.reset(); } }, 800);
+          // бот забил стакан — победа игрока
+          finishLocal('topout', 'me');
         },
       });
       state.oppGame = bot;
@@ -921,7 +933,7 @@
     }
 
     stopLoop();
-    state.matchEnd = Date.now() + (duration || MATCH_DURATION_DEFAULT);
+    state.matchEnd = 0; // без ограничения по времени
     state.lastTs = 0;
     state.running = true;
     state.rafId = requestAnimationFrame(loop);
@@ -955,14 +967,17 @@
     socket.emit('gameState', {
       board: encodeBoard(g.board),
       piece: active,
+      next: g.queue[0] || null,
       score: g.score,
       lines: g.lines,
       level: g.level,
+      burn: g.burn,
+      dead: g.dead,
     });
   }
 
   /* ---------------- Завершение матча ---------------- */
-  function finishLocal(reason) {
+  function finishLocal(reason, forcedWinner) {
     if (state.resultShown) return;
     state.resultShown = true;
     stopLoop();
@@ -971,7 +986,8 @@
     const myLines = state.myGame ? state.myGame.lines : 0;
     const oppLines = state.oppGame ? state.oppGame.lines : (state.oppLines || 0);
     let winnerId;
-    if (reason === 'topout') winnerId = 'opp';
+    if (forcedWinner) winnerId = forcedWinner;
+    else if (reason === 'topout') winnerId = 'opp';
     else if (my > opp) winnerId = 'me';
     else if (opp > my) winnerId = 'opp';
     else winnerId = 'draw';
@@ -992,13 +1008,12 @@
 
     els.resYouName.textContent = state.myName;
     els.resOppName.textContent = state.oppName;
-    els.resYouScore.textContent = myScore;
-    els.resOppScore.textContent = oppScore;
-    els.resYouLines.textContent = myLines + ' линий';
-    els.resOppLines.textContent = oppLines + ' линий';
+    els.resYouScore.textContent = String(myScore).padStart(6, '0');
+    els.resOppScore.textContent = String(oppScore).padStart(6, '0');
+    els.resYouLines.textContent = myLines + ' ЛИНИЙ';
+    els.resOppLines.textContent = oppLines + ' ЛИНИЙ';
 
     const reasons = {
-      time: 'Время вышло.',
       topout: 'Стакан переполнен.',
       leave: 'Соперник покинул матч.',
       disconnect: 'Соперник отключился.',
@@ -1006,31 +1021,28 @@
     };
 
     let win;
+    els.resultTitle.className = 'result-title';
     if (winnerId === 'draw') {
       win = null;
-      els.resultEmoji.textContent = '🤝';
-      els.resultTitle.textContent = 'Ничья';
+      els.resultTitle.textContent = 'НИЧЬЯ';
       Stats.addDraw();
     } else if (winnerId === 'me') {
       win = true;
-      els.resultEmoji.textContent = '🏆';
-      els.resultTitle.textContent = 'Победа!';
+      els.resultTitle.textContent = 'ПОБЕДА';
+      els.resultTitle.classList.add('win');
       Stats.addWin();
       Sound.win();
     } else {
       win = false;
-      els.resultEmoji.textContent = '💀';
-      els.resultTitle.textContent = 'Поражение';
+      els.resultTitle.textContent = 'ПОРАЖЕНИЕ';
+      els.resultTitle.classList.add('lose');
       Stats.addLoss();
       Sound.over();
     }
 
     let rtxt = reasons[reason] || '';
-    if (reason === 'topout' && win === false) rtxt = 'Твой стакан переполнился — поражение.';
-    if (reason === 'topout' && win === true) rtxt = 'Соперник забил стакан — победа!';
-    if (reason === 'time') {
-      rtxt = win === null ? 'Счёт равный — ничья.' : (win ? 'Ты набрал больше очков за 3 минуты.' : 'Соперник набрал больше очков за 3 минуты.');
-    }
+    if (reason === 'topout' && win === false) rtxt = 'ТВОЙ СТАКАН ПЕРЕПОЛНИЛСЯ';
+    if (reason === 'topout' && win === true) rtxt = 'СОПЕРНИК ЗАБИЛ СТАКАН';
     els.resultReason.textContent = rtxt;
 
     els.rematchBtn.style.display = state.mode === 'online' ? '' : 'none';
@@ -1170,7 +1182,8 @@
   });
 
   socket.on('onlineCount', (n) => {
-    els.onlineCount.textContent = n;
+    const el = $('onlineCount');
+    if (el) el.textContent = n;
   });
 
   socket.on('waiting', () => {
@@ -1230,7 +1243,9 @@
     state.oppPiece = nextPiece;
     state.oppScore = data.score || 0;
     state.oppLines = data.lines || 0;
-    state.oppLevel = data.level || 1;
+    state.oppLevel = data.level || 0;
+    state.oppBurn = data.burn || 0;
+    if (data.next) state.oppNext = data.next;
   });
 
   socket.on('gameOver', (data) => {
@@ -1362,7 +1377,7 @@
 
   els.soundBtn.addEventListener('click', () => {
     Sound.enabled = !Sound.enabled;
-    els.soundBtn.textContent = Sound.enabled ? '🔊' : '🔇';
+    if (els.soundBtn) els.soundBtn.textContent = Sound.enabled ? 'ЗВУК: ВКЛ' : 'ЗВУК: ВЫКЛ';
     if (Sound.enabled) Sound.init();
   });
 
@@ -1376,7 +1391,7 @@
   const keyMap = {
     ArrowLeft: 'left', ArrowRight: 'right', ArrowDown: 'down',
     ArrowUp: 'rotate', KeyX: 'rotate', KeyZ: 'rotateCCW',
-    Space: 'drop', KeyC: 'hold', ShiftLeft: 'hold',
+    Space: 'drop',
   };
 
   document.addEventListener('keydown', (e) => {
@@ -1413,9 +1428,6 @@
       case 'drop':
         g.hardDrop();
         break;
-      case 'hold':
-        g.hold();
-        break;
     }
   });
 
@@ -1440,7 +1452,6 @@
       if (act === 'right') { if (g.move(1)) Sound.move(); g.dasDir = 1; g.dasTimer = 0; g.dasCharged = false; }
       if (act === 'down') { g.softHeld = true; g.softTimer = 45; g.softDrop(); }
       if (act === 'rotate') { if (g.rotate(1)) Sound.rotate(); }
-      if (act === 'hold') g.hold();
       if (act === 'drop') g.hardDrop();
     };
     const end = (e) => {
@@ -1578,8 +1589,8 @@
     Stats.render();
     initCanvases();
     drawMini(nextCtx, null, state.miniSize);
-    drawMini(holdCtx, null, state.miniSize);
-    els.soundBtn.textContent = Sound.enabled ? '🔊' : '🔇';
+    drawMini(oppNextCtx, null, state.miniSize);
+    if (els.soundBtn) els.soundBtn.textContent = Sound.enabled ? 'ЗВУК: ВКЛ' : 'ЗВУК: ВЫКЛ';
   }
 
   init();

@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.4.3';
+  window.__netBuild = 'v2.5.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -92,6 +92,8 @@
     let lastStateSent = 0;
     let pendingStart = null;
     let timeEndTimer = null;
+    // Матч идёт без ограничения по времени: до первого переполненного стакана.
+    const NO_TIME_LIMIT = 24 * 60 * 60 * 1000;
     let hbTimer = null, silenceTimer = null, helloTimer = null;
 
     const seenMid = new Set();
@@ -1024,18 +1026,18 @@
       if (m.t === 'join' || m.t === 'host-open') {
         if (oppId !== m.id) { oppId = m.id; oppName = m.name || oppName; }
         if (!inMatch && !ended) {
-          fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration: 180000 });
+          fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration: NO_TIME_LIMIT });
           if (isHost) scheduleStart(400);
         }
       } else if (m.t === 'start') {
         if (m.name) oppName = m.name;
-        applyStart(m.at, m.duration || 180000);
+        applyStart(m.at, m.duration || NO_TIME_LIMIT);
       } else if (m.t === 'state') {
         if (!inMatch || ended) return;
         lastOppStateAt = Date.now();
         scores.opp = typeof m.score === 'number' ? m.score : scores.opp;
         lines.opp = typeof m.lines === 'number' ? m.lines : lines.opp;
-        fire('opponentState', { from: m.id, board: m.board, piece: m.piece, score: m.score, lines: m.lines, level: m.level });
+        fire('opponentState', { from: m.id, board: m.board, piece: m.piece, next: m.next, score: m.score, lines: m.lines, level: m.level, burn: m.burn, dead: m.dead });
       } else if (m.t === 'away') {
         oppAway = true;
         fire('warn', { text: 'Соперник отошёл (вкладка неактивна). Матч продолжается.' });
@@ -1065,8 +1067,8 @@
         pendingStart = null;
         if (inMatch && !ended) return;
         const at = Date.now() + 1600;
-        publishCtrl({ t: 'start', at, duration: 180000, name: myName });
-        applyStart(at, 180000);
+        publishCtrl({ t: 'start', at, duration: NO_TIME_LIMIT, name: myName });
+        applyStart(at, NO_TIME_LIMIT);
       }, delay);
     }
 
@@ -1211,7 +1213,7 @@
           const now = Date.now();
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
-          const env = envelope({ t: 'state', board: data.board, piece: data.piece, score: data.score, lines: data.lines, level: data.level });
+          const env = envelope({ t: 'state', board: data.board, piece: data.piece, next: data.next, score: data.score, lines: data.lines, level: data.level, burn: data.burn, dead: data.dead });
           lastStateEnv = env;
           checkStall();
           if (p2pReady && dc && dc.readyState === 'open') {

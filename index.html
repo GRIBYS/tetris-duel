@@ -3,19 +3,12 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Tetris Duel 1v1 — дуэли на очки онлайн</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.4.3">
-<meta name="description" content="Онлайн-дуэли в тетрис 1 на 1: только очки, без мусора и увеличения стакана. 3 минуты на матч.">
-<link rel="stylesheet" href="style.css?v2.4.3">
+<title>TETRIS DUEL — дуэль 1 на 1</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.5.0">
+<meta name="description" content="Классическая дуэль в тетрис 1 на 1: только очки, без времени, без мусора. Кто продержится дольше — тот и победил.">
+<link rel="stylesheet" href="style.css?v2.5.0">
 </head>
 <body>
-<header class="topbar">
-  <div class="logo"><span class="logo-tetris">TETRIS</span> <span class="logo-duel">DUEL 1v1</span></div>
-  <div class="top-right">
-    <div class="online-pill"><span class="dot"></span> <span id="onlineCount">0</span> онлайн</div>
-    <button id="soundBtn" class="icon-btn" title="Звук">🔊</button>
-  </div>
-</header>
 
 <div id="netBanner" class="net-banner" hidden></div>
 <div id="diagPanel" class="diag-panel" hidden></div>
@@ -24,153 +17,153 @@
 
   <!-- ЛОББИ -->
   <section id="screen-lobby" class="screen active">
-    <div class="hero">
-      <h1>Дуэль по тетрису<br><span class="accent">1 на 1 на очки</span></h1>
-      <p class="subtitle">Никакого мусора и атак. Только ты, соперник и скорость. У кого больше очков за 3 минуты — тот и победил.</p>
-    </div>
+    <h1 class="logo">TETRIS<span class="logo-sep">·</span>DUEL</h1>
+    <div class="logo-sub">1 V 1 &nbsp;·&nbsp; ТОЛЬКО ОЧКИ &nbsp;·&nbsp; БЕЗ ВРЕМЕНИ</div>
 
-    <div class="lobby-grid">
-      <div class="card play-card">
-        <label class="field-label" for="nameInput">Твой ник</label>
-        <input id="nameInput" type="text" maxlength="20" placeholder="Например, TetrisPro" autocomplete="off">
-        <button id="onlineBtn" class="btn btn-primary btn-big">⚔️ Играть 1 на 1 онлайн</button>
-        <button id="botBtn" class="btn btn-secondary btn-big">🤖 Тренировка против бота</button>
-        <p class="hint">Онлайн-режим: жмёшь кнопку — и тебя ставят против случайного соперника из очереди.</p>
+    <div class="lobby">
+      <label class="lbl" for="nameInput">ИМЯ</label>
+      <input id="nameInput" type="text" maxlength="12" placeholder="ИГРОК" autocomplete="off" spellcheck="false">
 
-        <div class="code-block">
-          <label class="field-label" for="codeInput">Играть с другом по коду</label>
-          <div class="code-row">
-            <input id="codeInput" type="text" maxlength="8" placeholder="КОД" autocomplete="off" spellcheck="false">
-            <button id="joinCodeBtn" class="btn btn-secondary">Войти</button>
-          </div>
-          <button id="createCodeBtn" class="btn btn-secondary btn-small">Создать комнату и получить код</button>
-        </div>
-        <div class="stats-row">
-          <div class="stat"><span id="statWins">0</span><small>побед</small></div>
-          <div class="stat"><span id="statLosses">0</span><small>поражений</small></div>
-          <div class="stat"><span id="statBest">0</span><small>рекорд очков</small></div>
-        </div>
+      <button id="onlineBtn" class="btn btn-you">ИГРАТЬ 1 НА 1</button>
+      <button id="botBtn" class="btn">ТРЕНИРОВКА</button>
+
+      <div class="sep"></div>
+
+      <label class="lbl" for="codeInput">ИГРАТЬ С ДРУГОМ ПО КОДУ</label>
+      <div class="code-row">
+        <input id="codeInput" type="text" maxlength="8" placeholder="КОД" autocomplete="off" spellcheck="false">
+        <button id="joinCodeBtn" class="btn btn-small">ВОЙТИ</button>
+      </div>
+      <button id="createCodeBtn" class="btn btn-small">СОЗДАТЬ КОМНАТУ</button>
+
+      <div class="sep"></div>
+
+      <div class="keys">
+        <span><b>ВЛЕВО</b> <b>ВПРАВО</b> движение</span>
+        <span><b>ВНИЗ</b> ускорить падение</span>
+        <span><b>ВВЕРХ</b> или <b>X</b> поворот</span>
+        <span><b>Z</b> поворот назад</span>
+        <span><b>ПРОБЕЛ</b> сброс</span>
       </div>
 
-      <div class="card rules-card">
-        <h2>Как играть</h2>
-        <ul class="rules">
-          <li><b>3 минуты</b> на матч. Больше очков — победа.</li>
-          <li><b>Без мусора:</b> доски независимы, никто не мешает стаканом.</li>
-          <li><b>Топ-аут = поражение:</b> если стакан переполнился — матч окончен.</li>
-          <li>Очки: 1 линия — 100, 2 — 300, 3 — 500, 4 (тетрис) — 800 × уровень.</li>
-          <li>Комбо и тетрисы дают бонус. Скорость растёт с уровнем.</li>
-        </ul>
-        <h3>Управление</h3>
-        <div class="keys">
-          <span><kbd>←</kbd><kbd>→</kbd> движение</span>
-          <span><kbd>↓</kbd> мягкое падение</span>
-          <span><kbd>↑</kbd>/<kbd>X</kbd> поворот</span>
-          <span><kbd>Z</kbd> поворот назад</span>
-          <span><kbd>Space</kbd> сброс</span>
-          <span><kbd>C</kbd> запасная фигура</span>
-        </div>
+      <div class="stats-row">
+        <div class="stat"><span id="statWins">0</span><small>ПОБЕД</small></div>
+        <div class="stat"><span id="statLosses">0</span><small>ПОРАЖЕНИЙ</small></div>
+        <div class="stat"><span id="statBest">0</span><small>РЕКОРД</small></div>
       </div>
     </div>
   </section>
 
-  <!-- ОЖИДАНИЕ СОПЕРНИКА -->
+  <!-- ОЖИДАНИЕ -->
   <section id="screen-waiting" class="screen">
-    <div class="card center-card">
-      <div class="spinner"></div>
-      <h2>Ищем соперника…</h2>
-      <p id="waitingText">Ты в очереди. Как только кто-то зайдёт — матч начнётся.</p>
-      <p id="netStatus" class="net-status">Подключаемся…</p>
-      <button id="cancelQueueBtn" class="btn btn-secondary">Отмена</button>
+    <div class="wait-box">
+      <div class="wait-title" id="waitTitle">ЖДЁМ СОПЕРНИКА</div>
+      <div class="wait-bar"><i></i></div>
+      <p id="waitingText" class="wait-text">Ты в очереди.</p>
+      <p id="netStatus" class="net-status"></p>
+      <button id="cancelQueueBtn" class="btn btn-small">ОТМЕНА</button>
     </div>
   </section>
 
   <!-- ИГРА -->
   <section id="screen-game" class="screen">
-    <div class="match-bar">
-      <div class="player-tag you">
-        <span class="tag-name" id="youName">Вы</span>
-        <span class="tag-score" id="youScore">0</span>
-      </div>
-      <div class="timer-box">
-        <div id="timerText">3:00</div>
-        <div class="timer-label">осталось</div>
-        <div id="gameNetInfo" class="game-net-info"></div>
-      </div>
-      <div class="player-tag opp">
-        <span class="tag-name" id="oppName">Соперник</span>
-        <span class="tag-score" id="oppScore">0</span>
-      </div>
+    <div class="hud-top">
+      <button id="leaveBtn" class="btn-tiny">ВЫЙТИ</button>
+      <div id="gameNetInfo" class="net-mini"></div>
+      <button id="soundBtn" class="btn-tiny">ЗВУК: ВКЛ</button>
     </div>
 
-    <div class="boards">
-      <div class="board-wrap opp-wrap">
-        <div class="board-title" id="oppTitle">Соперник</div>
-        <canvas id="oppCanvas" width="150" height="300"></canvas>
-        <div class="mini-stats">
-          <span>Линий: <b id="oppLines">0</b></span>
-          <span>Уровень: <b id="oppLevel">1</b></span>
+    <div class="arena">
+      <!-- мой стакан: цифры слева, стакан справа -->
+      <div class="panel panel-you">
+        <div class="pstats">
+          <div class="box score-box">
+            <div class="lbl">SCORE</div>
+            <div class="val" id="youScore">000000</div>
+            <div class="delta" id="youDelta"></div>
+          </div>
+          <div class="box next-box">
+            <div class="lbl">NEXT</div>
+            <canvas id="nextCanvas" width="120" height="120"></canvas>
+          </div>
+          <div class="box line-box">
+            <div class="lbl">LINE</div>
+            <div class="val val-s" id="myLines">000</div>
+          </div>
+          <div class="pname" id="youName">ВЫ</div>
+        </div>
+        <div class="board-col">
+          <canvas id="mainCanvas" width="300" height="600"></canvas>
+          <div class="board-bottom">
+            <div class="box tiny"><span class="lbl">LV</span><span class="val val-t" id="myLevel">00</span></div>
+            <div class="box tiny"><span class="lbl">BRN</span><span class="val val-t" id="myBurn">000</span></div>
+          </div>
+          <div class="touch-controls" id="touchControls">
+            <div class="tc-row">
+              <button data-act="left">ЛЕВО</button>
+              <button data-act="rotate">ПОВОРОТ</button>
+              <button data-act="right">ПРАВО</button>
+            </div>
+            <div class="tc-row">
+              <button data-act="down">ВНИЗ</button>
+              <button data-act="drop">СБРОС</button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div class="board-wrap main-wrap">
-        <canvas id="mainCanvas" width="300" height="600"></canvas>
-        <div class="touch-controls" id="touchControls">
-          <div class="tc-row">
-            <button data-act="left">◀</button>
-            <button data-act="rotate">⟳</button>
-            <button data-act="right">▶</button>
-          </div>
-          <div class="tc-row">
-            <button data-act="hold">Hold</button>
-            <button data-act="down">▼</button>
-            <button data-act="drop">DROP</button>
-          </div>
-        </div>
-      </div>
+      <div class="vs">VS</div>
 
-      <div class="side-panel">
-        <div class="panel-box">
-          <div class="panel-title">Следующая</div>
-          <canvas id="nextCanvas" width="120" height="120"></canvas>
+      <!-- стакан соперника: стакан слева, цифры справа -->
+      <div class="panel panel-opp">
+        <div class="board-col">
+          <canvas id="oppCanvas" width="150" height="300"></canvas>
+          <div class="board-bottom">
+            <div class="box tiny"><span class="lbl">LV</span><span class="val val-t" id="oppLevel">00</span></div>
+            <div class="box tiny"><span class="lbl">BRN</span><span class="val val-t" id="oppBurn">000</span></div>
+          </div>
         </div>
-        <div class="panel-box">
-          <div class="panel-title">Запасная</div>
-          <canvas id="holdCanvas" width="120" height="120"></canvas>
+        <div class="pstats">
+          <div class="box score-box">
+            <div class="lbl">SCORE</div>
+            <div class="val" id="oppScore">000000</div>
+            <div class="delta" id="oppDelta"></div>
+          </div>
+          <div class="box next-box">
+            <div class="lbl">NEXT</div>
+            <canvas id="oppNextCanvas" width="120" height="120"></canvas>
+          </div>
+          <div class="box line-box">
+            <div class="lbl">LINE</div>
+            <div class="val val-s" id="oppLines">000</div>
+          </div>
+          <div class="pname" id="oppName">СОПЕРНИК</div>
         </div>
-        <div class="panel-box stats-box">
-          <div>Очки: <b id="myScore">0</b></div>
-          <div>Линий: <b id="myLines">0</b></div>
-          <div>Уровень: <b id="myLevel">1</b></div>
-          <div>Комбо: <b id="myCombo">—</b></div>
-        </div>
-        <button id="leaveBtn" class="btn btn-danger btn-small">Покинуть матч</button>
       </div>
     </div>
   </section>
 
   <!-- РЕЗУЛЬТАТ -->
   <section id="screen-result" class="screen">
-    <div class="card center-card result-card">
-      <div id="resultEmoji" class="result-emoji">🏆</div>
-      <h2 id="resultTitle">Победа!</h2>
+    <div class="result">
+      <div id="resultTitle" class="result-title">ПОБЕДА</div>
       <p id="resultReason" class="result-reason"></p>
       <div class="result-scores">
         <div class="rs-box">
-          <span id="resYouName">Вы</span>
-          <b id="resYouScore">0</b>
-          <small id="resYouLines">0 линий</small>
+          <span class="lbl" id="resYouName">ВЫ</span>
+          <b class="val" id="resYouScore">000000</b>
+          <small id="resYouLines">0 ЛИНИЙ</small>
         </div>
         <div class="rs-vs">VS</div>
         <div class="rs-box">
-          <span id="resOppName">Соперник</span>
-          <b id="resOppScore">0</b>
-          <small id="resOppLines">0 линий</small>
+          <span class="lbl" id="resOppName">СОПЕРНИК</span>
+          <b class="val" id="resOppScore">000000</b>
+          <small id="resOppLines">0 ЛИНИЙ</small>
         </div>
       </div>
       <div class="result-actions">
-        <button id="rematchBtn" class="btn btn-primary">🔁 Реванш</button>
-        <button id="toLobbyBtn" class="btn btn-secondary">В лобби</button>
+        <button id="rematchBtn" class="btn">РЕВАНШ</button>
+        <button id="toLobbyBtn" class="btn btn-ghost">В МЕНЮ</button>
       </div>
       <p id="rematchHint" class="hint"></p>
     </div>
@@ -178,10 +171,10 @@
 
 </main>
 
-<footer class="footer">Tetris Duel 1v1 · чисто на очки · без мусора · 3 минуты на матч · <span id="appVersion" class="ver-click" title="Показать диагностику">сборка v2.4.3</span></footer>
+<footer class="footer">TETRIS DUEL &nbsp;·&nbsp; КЛАССИКА &nbsp;·&nbsp; ТОЛЬКО ОЧКИ &nbsp;·&nbsp; <span id="appVersion" class="ver-click" title="Диагностика">сборка v2.5.0</span></footer>
 
-<script src="vendor/mqtt.min.js?v2.4.3"></script>
-<script src="net-mqtt.js?v2.4.3"></script>
-<script src="app.js?v2.4.3"></script>
+<script src="vendor/mqtt.min.js?v2.5.0"></script>
+<script src="net-mqtt.js?v2.5.0"></script>
+<script src="app.js?v2.5.0"></script>
 </body>
 </html>
