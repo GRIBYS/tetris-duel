@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.9.3">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.9.4">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -541,9 +541,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.9.3" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.9.4" title="">·</span></footer>
 
-<script src="config.js?v2.9.3"></script>
+<script src="config.js?v2.9.4"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1060,7 +1060,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.9.3';
+  window.__netBuild = 'v2.9.4';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1738,6 +1738,7 @@ safe-buffer/index.js:
     let lastP2PAt = 0;
     let lastStateReq = 0;
     let roomWatch = null;
+    let autoSearch = false;   // поиск запущен игроком, а не сторожем
     let announceTimer = null;
 
     // Пока матч не начался, напоминаем о себе в комнате каждые 1.5 с: первый пакет
@@ -1747,10 +1748,16 @@ safe-buffer/index.js:
       if (announceTimer) clearInterval(announceTimer);
       const t0 = Date.now();
       announceTimer = setInterval(() => {
-        if (inMatch || ended || !roomId || Date.now() - t0 > 20000) {
-          clearInterval(announceTimer); announceTimer = null; return;
+        if (inMatch || ended || !roomId || Date.now() - t0 > 25000) {
+          clearInterval(announceTimer); announceTimer = null;
+          if (!inMatch) unsubscribeTopic(QUEUE);
+          return;
         }
         publishCtrl({ t: isHost ? 'host-open' : 'join', name: myName });
+        // и в общую очередь: тот, кто ещё ищет, должен нас увидеть и прийти в ту же
+        // комнату (имя комнаты считается из двух id, поэтому совпадёт)
+        publish({ t: 'hello', name: myName, room: roomId }, QUEUE, 0);
+        subscribeTopic(QUEUE, 0);
       }, 1500);
     }
 
@@ -1762,8 +1769,9 @@ safe-buffer/index.js:
       roomWatch = setTimeout(() => {
         roomWatch = null;
         if (inMatch || ended || !roomId) return;
+        const again = autoSearch;
         resetRoom();
-        startSearch(myName);
+        if (again) startSearch(myName);   // после «отмены» сами не начинаем
       }, seconds * 1000);
     }
     let stateSends = 0;
@@ -2026,6 +2034,7 @@ safe-buffer/index.js:
       // поиск молча висел, помогала только перезагрузка страницы.
       if (roomId || inMatch || ended) resetRoom();
       searching = true;
+      autoSearch = true;
       invited = false;
       searchStart = Date.now();
       subscribeTopic(QUEUE, 0);
@@ -2084,7 +2093,6 @@ safe-buffer/index.js:
       oppId = peer.id;
       oppName = peer.name || 'Игрок';
       subscribeTopic(roomTopic(roomId), 1);
-      unsubscribeTopic(QUEUE);
       mbqStop();
       mbStart(roomId);
       publishCtrl({ t: host ? 'host-open' : 'join', name: myName });
@@ -2098,7 +2106,6 @@ safe-buffer/index.js:
       oppId = other.id;
       oppName = other.name;
       subscribeTopic(roomTopic(roomId), 1);
-      unsubscribeTopic(QUEUE);
       mbStart(roomId);
       publish({ t: 'invite', to: other.id, name: myName, room: roomId }, QUEUE, 0);
       mbqAnnounce(roomId, other.id);
@@ -2115,7 +2122,6 @@ safe-buffer/index.js:
       oppId = hostId;
       oppName = hostName;
       subscribeTopic(roomTopic(roomId), 1);
-      unsubscribeTopic(QUEUE);
       mbqStop();
       mbStart(roomId);
       publishCtrl({ t: 'join', name: myName });
@@ -2291,6 +2297,7 @@ safe-buffer/index.js:
       meDead = false;
       oppDead = false;
       finishing = false;
+      unsubscribeTopic(QUEUE);
       matchSeed = seedFor(at, seed);
       matchEnd = at + duration;
       lastSeen = Date.now();
@@ -2474,6 +2481,7 @@ safe-buffer/index.js:
           startSearch(data.name);
           break;
         case 'cancelQueue':
+          autoSearch = false;
           stopSearch();
           if (!inMatch) resetRoom();
           break;
@@ -2526,6 +2534,7 @@ safe-buffer/index.js:
           else if (!isHost) setTimeout(() => { if (rematchVotes.size >= 2) maybeStartRematch(); }, 1500);
           break;
         case 'leaveRoom':
+          autoSearch = false;
           if (roomId) publishCtrl({ t: 'bye' });
           resetRoom();
           break;
@@ -2568,7 +2577,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.9.3';
+  window.__appBuild = 'v2.9.4';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
