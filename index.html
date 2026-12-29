@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.8.1">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.8.2">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,9 +532,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.8.1" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.8.2" title="">·</span></footer>
 
-<script src="config.js?v2.8.1"></script>
+<script src="config.js?v2.8.2"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1051,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.8.1';
+  window.__netBuild = 'v2.8.2';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1682,7 +1682,7 @@ safe-buffer/index.js:
         if (mbqSeen.has(m.mid)) return;
         mbqSeen.add(m.mid);
       }
-      if (m.ts && Date.now() - m.ts > 60000) return;
+      if (m.ts && Date.now() - m.ts > 10000) return;   // очередь живёт секундами
       if (m.t === 'hello') {
         if (searching && !invited && !roomId && Date.now() - searchStart > PAIR_DELAY && myId < m.id) {
           hostRoom({ id: m.id, name: m.name || 'Игрок' });
@@ -1705,6 +1705,20 @@ safe-buffer/index.js:
     let pc = null, dc = null, p2pReady = false;
     let lastP2PAt = 0;
     let lastStateReq = 0;
+    let roomWatch = null;
+
+    // Комната из поиска должна «ожить» за считанные секунды. Если соперник так и не
+    // появился (например, нас занесло старым приглашением в мёртвую комнату) —
+    // забываем её и продолжаем искать, а не висим до перезагрузки страницы.
+    function watchAutoRoom(seconds) {
+      if (roomWatch) clearTimeout(roomWatch);
+      roomWatch = setTimeout(() => {
+        roomWatch = null;
+        if (inMatch || ended || !roomId) return;
+        resetRoom();
+        startSearch(myName);
+      }, seconds * 1000);
+    }
     let stateSends = 0;
     let oppSends = -1;
     let p2pRetry = null;
@@ -2015,6 +2029,7 @@ safe-buffer/index.js:
       mbStart(roomId);
       publish({ t: 'invite', to: other.id, name: myName, room: roomId }, QUEUE, 0);
       mbqAnnounce(roomId, other.id);
+      watchAutoRoom(10);
       publishCtrl({ t: 'join', name: myName });
       stopSearch();
     }
@@ -2030,6 +2045,7 @@ safe-buffer/index.js:
       mbqStop();
       mbStart(roomId);
       publishCtrl({ t: 'join', name: myName });
+      watchAutoRoom(10);
     }
 
     function hostCodeRoom(code, name) {
@@ -2084,6 +2100,7 @@ safe-buffer/index.js:
       }
 
       if (m.t === 'join' || m.t === 'host-open') {
+        if (roomWatch) { clearTimeout(roomWatch); roomWatch = null; }
         if (oppId !== m.id) { oppId = m.id; oppName = m.name || oppName; }
         if (!inMatch && !ended) {
           fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration: NO_TIME_LIMIT, seed: matchSeed });
@@ -2364,6 +2381,7 @@ safe-buffer/index.js:
       oppDead = false;
       finishing = false;
       hopState = 0;
+      if (roomWatch) { clearTimeout(roomWatch); roomWatch = null; }
       if (startRetry) { clearInterval(startRetry); startRetry = null; }
       if (startWatch) { clearInterval(startWatch); startWatch = null; }
       pendingStart = null;
@@ -2473,7 +2491,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.8.1';
+  window.__appBuild = 'v2.8.2';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
