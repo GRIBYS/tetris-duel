@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.6.1';
+  window.__appBuild = 'v2.6.2';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -1614,6 +1614,59 @@
     btn.addEventListener('mouseup', end);
     btn.addEventListener('mouseleave', end);
   });
+
+  /* ---------------- Геймпад ---------------- */
+  (() => {
+    const BTN = { ROTATE: [0, 12], CCW: [2], DROP: [1, 3, 5], LEFT: [14], RIGHT: [15], DOWN: [13] };
+    const prev = { left: false, right: false, down: false };
+    const pressed = (pad, list) => list.some((i) => !!(pad.buttons[i] && pad.buttons[i].pressed));
+
+    function activePad() {
+      if (!navigator.getGamepads) return null;
+      const pads = navigator.getGamepads();
+      for (let i = 0; i < pads.length; i++) if (pads[i] && pads[i].connected) return pads[i];
+      return null;
+    }
+
+    function tick() {
+      requestAnimationFrame(tick);
+      const pad = activePad();
+      const g = state.myGame;
+      const live = pad && state.running && g && g.running;
+      if (!live) {
+        if (g) {
+          if (prev.left && g.dasDir === -1) g.dasDir = 0;
+          if (prev.right && g.dasDir === 1) g.dasDir = 0;
+          if (prev.down) { g.softHeld = false; g.softTimer = 0; }
+        }
+        prev.left = prev.right = prev.down = false;
+        return;
+      }
+      const ax = pad.axes[0] || 0;
+      const ay = pad.axes[1] || 0;
+      const left = pressed(pad, BTN.LEFT) || ax < -0.55;
+      const right = pressed(pad, BTN.RIGHT) || ax > 0.55;
+      const down = pressed(pad, BTN.DOWN) || ay > 0.55;
+
+      if (left && !prev.left) { if (g.move(-1)) Sound.move(); g.dasDir = -1; g.dasTimer = 0; g.dasCharged = false; }
+      if (!left && prev.left && g.dasDir === -1) g.dasDir = 0;
+      if (right && !prev.right) { if (g.move(1)) Sound.move(); g.dasDir = 1; g.dasTimer = 0; g.dasCharged = false; }
+      if (!right && prev.right && g.dasDir === 1) g.dasDir = 0;
+      if (down && !prev.down) { g.softHeld = true; g.softTimer = 45; g.softDrop(); }
+      if (!down && prev.down) { g.softHeld = false; g.softTimer = 0; }
+
+      const rot = pressed(pad, BTN.ROTATE);
+      const ccw = pressed(pad, BTN.CCW);
+      const drop = pressed(pad, BTN.DROP);
+      if (rot && !prev.rot) { if (g.rotate(1)) Sound.rotate(); }
+      if (ccw && !prev.ccw) { if (g.rotate(-1)) Sound.rotate(); }
+      if (drop && !prev.drop) g.hardDrop();
+
+      prev.left = left; prev.right = right; prev.down = down; prev.rot = rot; prev.ccw = ccw; prev.drop = drop;
+    }
+    requestAnimationFrame(tick);
+    if (/[?&]dbg=1/.test(location.search)) window.__tdState = state;
+  })();
 
   // Свайпы по доске
   (() => {
