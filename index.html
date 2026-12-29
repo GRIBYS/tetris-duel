@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.8.0">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.8.1">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,9 +532,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.8.0" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.8.1" title="">·</span></footer>
 
-<script src="config.js?v2.8.0"></script>
+<script src="config.js?v2.8.1"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1051,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.8.0';
+  window.__netBuild = 'v2.8.1';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1572,7 +1572,6 @@ safe-buffer/index.js:
               mbPeerSeq = seq;
             }
             if (m.ts && Date.now() - m.ts > TDB_FRESH_MS) return;
-            if (m.ts && m.ts < mbSince) return;
             if (m.mid) {
               if (seenMid.has(m.mid)) return;
               seenMid.add(m.mid);
@@ -1961,6 +1960,10 @@ safe-buffer/index.js:
     /* ---------------- очередь / поиск ---------------- */
     function startSearch(name) {
       myName = name || myName;
+      // После матча в модуле остаются старая комната и флаг приглашения. Из-за них
+      // условие «!invited && !roomId» не давало ни создать комнату, ни войти —
+      // поиск молча висел, помогала только перезагрузка страницы.
+      if (roomId || inMatch || ended) resetRoom();
       searching = true;
       invited = false;
       searchStart = Date.now();
@@ -2208,7 +2211,7 @@ safe-buffer/index.js:
       matchStartedAt = Date.now() + 1600; // матч начинается после обратного отсчёта
 
       clearInterval(hbTimer);
-      hbTimer = setInterval(() => { if (inMatch && !ended && !p2pReady) publishCtrl({ t: 'hb', st: stateSends }); }, HB_MS);
+      hbTimer = setInterval(() => { if (inMatch && !ended) publishCtrl({ t: 'hb', st: stateSends }); }, HB_MS);
       clearInterval(silenceTimer);
       silenceTimer = setInterval(checkSilence, 2000);
       clearInterval(stallTimer);
@@ -2361,6 +2364,11 @@ safe-buffer/index.js:
       oppDead = false;
       finishing = false;
       hopState = 0;
+      if (startRetry) { clearInterval(startRetry); startRetry = null; }
+      if (startWatch) { clearInterval(startWatch); startWatch = null; }
+      pendingStart = null;
+      silenceWarned = false;
+      lastStateReq = 0;
     }
     let hopState = 0;
 
@@ -2383,7 +2391,14 @@ safe-buffer/index.js:
           joinCodeRoom(data.code, data.name);
           break;
         case 'gameState': {
-          if (ended) return;
+          // Игра идёт, а модуль считает матч завершённым — значит «начали» до нас
+          // не дошло. Без этого мы молчали бы весь матч: соперник не видел ничего.
+          if (ended && roomId) {
+            ended = false; inMatch = true; lastSeen = Date.now();
+            silenceWarned = false; lastStateReq = 0;
+            if (!matchStartedAt || matchStartedAt > Date.now()) matchStartedAt = Date.now();
+          }
+          if (ended || !roomId) return;
           scores.mine = typeof data.score === 'number' ? data.score : scores.mine;
           lines.mine = typeof data.lines === 'number' ? data.lines : lines.mine;
           const now = Date.now();
@@ -2458,7 +2473,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.8.0';
+  window.__appBuild = 'v2.8.1';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
