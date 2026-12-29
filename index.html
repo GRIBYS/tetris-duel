@@ -4,9 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>TETRIS DUEL — дуэль 1 на 1</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.5.0">
-<meta name="description" content="Классическая дуэль в тетрис 1 на 1: только очки, без времени, без мусора. Кто продержится дольше — тот и победил.">
-<link rel="stylesheet" href="style.css?v2.5.0">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.5.1">
+<meta name="description" content="Классическая дуэль в тетрис 1 на 1: два стакана, очки за сожжённые линии, матч до последнего стакана.">
+<link rel="stylesheet" href="style.css?v2.5.1">
 </head>
 <body>
 
@@ -18,7 +18,7 @@
   <!-- ЛОББИ -->
   <section id="screen-lobby" class="screen active">
     <h1 class="logo">TETRIS<span class="logo-sep">·</span>DUEL</h1>
-    <div class="logo-sub">1 V 1 &nbsp;·&nbsp; ТОЛЬКО ОЧКИ &nbsp;·&nbsp; БЕЗ ВРЕМЕНИ</div>
+    <div class="logo-sub">1 V 1</div>
 
     <div class="lobby">
       <label class="lbl" for="nameInput">ИМЯ</label>
@@ -141,6 +141,7 @@
         </div>
       </div>
     </div>
+    <div id="matchStatus" class="match-status"></div>
   </section>
 
   <!-- РЕЗУЛЬТАТ -->
@@ -171,10 +172,10 @@
 
 </main>
 
-<footer class="footer">TETRIS DUEL &nbsp;·&nbsp; КЛАССИКА &nbsp;·&nbsp; ТОЛЬКО ОЧКИ &nbsp;·&nbsp; <span id="appVersion" class="ver-click" title="Диагностика">сборка v2.5.0</span></footer>
+<footer class="footer">TETRIS DUEL &nbsp;·&nbsp; <span id="appVersion" class="ver-click" title="Диагностика">сборка v2.5.1</span></footer>
 
-<script src="vendor/mqtt.min.js?v2.5.0"></script>
-<script src="net-mqtt.js?v2.5.0"></script>
-<script src="app.js?v2.5.0"></script>
+<script src="vendor/mqtt.min.js?v2.5.1"></script>
+<script src="net-mqtt.js?v2.5.1"></script>
+<script src="app.js?v2.5.1"></script>
 </body>
 </html>

@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.5.0';
+  window.__appBuild = 'v2.5.1';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -255,10 +255,8 @@
       if (!this.running || this.dead) return;
       if (!this.collides(this.pieceMatrix, this.pieceX, this.pieceY + 1)) {
         this.pieceY += 1;
-        this.score += 1;
         this.lockTimer = 0;
         this.dropAcc = 0;
-        this.onScoreChange(this.score);
       } else {
         // мягкое падение не фиксирует фигуру мгновенно — работает обычная задержка
         this.dropAcc = 0;
@@ -272,8 +270,7 @@
         this.pieceY += 1;
         dist++;
       }
-      this.score += dist * 2;
-      this.onScoreChange(this.score);
+      // очки начисляются только за сожжённые линии — за падение и блоки ничего
       this.lockPiece();
     }
 
@@ -362,8 +359,6 @@
           this.softTimer -= 45;
           if (!this.collides(this.pieceMatrix, this.pieceX, this.pieceY + 1)) {
             this.pieceY += 1;
-            this.score += 1;
-            this.onScoreChange(this.score);
             this.lockTimer = 0;
           } else break;
         }
@@ -566,7 +561,7 @@
     youDelta: $('youDelta'), oppDelta: $('oppDelta'),
     myLines: $('myLines'), myLevel: $('myLevel'), myBurn: $('myBurn'),
     oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppBurn: $('oppBurn'),
-    leaveBtn: $('leaveBtn'),
+    leaveBtn: $('leaveBtn'), matchStatus: $('matchStatus'),
     // result
     resultTitle: $('resultTitle'), resultReason: $('resultReason'),
     resYouName: $('resYouName'), resOppName: $('resOppName'),
@@ -627,6 +622,13 @@
     },
   };
 
+  function setStatus(text) {
+    const el = els.matchStatus;
+    if (!el) return;
+    if (el.textContent !== (text || '')) el.textContent = text || '';
+    el.classList.toggle('on', !!text);
+  }
+
   function showScreen(name) {
     Object.values(els.screens).forEach(s => s.classList.remove('active'));
     els.screens[name].classList.add('active');
@@ -667,7 +669,7 @@
     const w = window.innerWidth;
     const h = window.innerHeight;
     const narrow = w < 720;
-    const statsW = narrow ? 58 : 122;      // колонка SCORE / NEXT / LINE
+    const statsW = narrow ? 64 : 140;      // колонка SCORE / NEXT / LINE
     const vsW = narrow ? 12 : 42;
     const availW = Math.min(w - 12, 1080);
     let cell = Math.floor((availW - 2 * statsW - vsW - 14) / (2 * COLS));
@@ -821,28 +823,37 @@
     }
 
     updateHUD();
+
+    if (state.resultShown) return;
+    const myDead = !!(state.myGame && state.myGame.dead);
+    if (state.mode === 'bot') {
+      const botDead = !!(state.oppGame && state.oppGame.dead);
+      if (botDead) state.oppDead = true;
+      if (myDead && botDead) { finishLocal('score'); return; }
+      if (myDead) setStatus('ТВОЙ СТАКАН ПЕРЕПОЛНЕН · ЖДЁМ СОПЕРНИКА');
+      else if (botDead) setStatus('СОПЕРНИК ЗАКОНЧИЛ · ДОИГРАЙ, ЧТОБЫ УЗНАТЬ ИТОГ');
+      else setStatus('');
+    } else if (state.mode === 'online') {
+      if (myDead && state.oppDead) setStatus('ОБА СТАКАНА ЗАКРЫТЫ · СЧИТАЕМ ОЧКИ');
+      else if (myDead) setStatus('ТВОЙ СТАКАН ПЕРЕПОЛНЕН · ЖДЁМ СОПЕРНИКА');
+      else if (state.oppDead) setStatus('СОПЕРНИК ЗАКОНЧИЛ · ДОИГРАЙ, ЧТОБЫ УЗНАТЬ ИТОГ');
+      else setStatus('');
+    }
   }
 
   // цифры как на табло: с ведущими нулями (028800)
-  const lastScore = { you: 0, opp: 0 };
-  const deltaTimers = {};
-
   function setNum(el, v, digits) {
     if (!el) return;
     const txt = String(Math.max(0, v | 0)).padStart(digits, '0');
     if (el.textContent !== txt) el.textContent = txt;
   }
 
-  function showDelta(el, v, who) {
+  // Под счётом — разница с соперником, как на трансляции: у лидера «+», у отстающего «-».
+  function setDiff(el, diff) {
     if (!el) return;
-    const prev = lastScore[who] || 0;
-    if (v > prev) {
-      el.textContent = '+' + String(v - prev).padStart(6, '0');
-      el.classList.add('on');
-      clearTimeout(deltaTimers[who]);
-      deltaTimers[who] = setTimeout(() => el.classList.remove('on'), 1500);
-    }
-    lastScore[who] = v;
+    const txt = (diff < 0 ? '-' : '+') + String(Math.abs(diff | 0)).padStart(6, '0');
+    if (el.textContent !== txt) el.textContent = txt;
+    el.classList.add('on');
   }
 
   function updateHUD() {
@@ -856,8 +867,10 @@
     setNum(els.oppLines, state.oppLines || 0, 3);
     setNum(els.oppLevel, state.oppLevel || 0, 2);
     setNum(els.oppBurn, state.oppBurn || 0, 3);
-    showDelta(els.youDelta, g.score, 'you');
-    showDelta(els.oppDelta, state.oppScore || 0, 'opp');
+    const myScore = g.score;
+    const oppScoreNow = state.oppScore || 0;
+    setDiff(els.youDelta, myScore - oppScoreNow);
+    setDiff(els.oppDelta, oppScoreNow - myScore);
     drawMini(nextCtx, g.queue[0], state.miniSize);
     drawMini(oppNextCtx, state.oppNext, state.miniSize);
   }
@@ -872,13 +885,11 @@
       ctx: mainCtx,
       onScoreChange: (s) => { Stats.setBest(s); },
       onTopOut: () => {
-        // Матч заканчивается только по переполнению стакана — таймера больше нет.
-        if (state.mode === 'online') {
-          if (els.gameNetInfo) els.gameNetInfo.textContent = 'СТАКАН ПЕРЕПОЛНЕН · ЖДЁМ СОПЕРНИКА';
-          socket.emit('topOut');
-        } else {
-          finishLocal('topout', 'opp');
-        }
+        // Стакан закрылся — матч НЕ заканчивается: доигрываем, пока не закроется второй,
+        // и только потом сравниваем очки.
+        state.meDead = true;
+        if (state.mode === 'online') socket.emit('topOut');
+        setStatus('ТВОЙ СТАКАН ПЕРЕПОЛНЕН · ЖДЁМ СОПЕРНИКА');
       },
     });
     state.myGame = g;
@@ -901,10 +912,11 @@
     state.oppGame = null;
     state.resultShown = false;
     state.rematchSent = false;
-    lastScore.you = 0;
-    lastScore.opp = 0;
-    if (els.youDelta) { els.youDelta.textContent = ''; els.youDelta.classList.remove('on'); }
-    if (els.oppDelta) { els.oppDelta.textContent = ''; els.oppDelta.classList.remove('on'); }
+    state.meDead = false;
+    state.oppDead = false;
+    setStatus('');
+    if (els.youDelta) els.youDelta.textContent = '+000000';
+    if (els.oppDelta) els.oppDelta.textContent = '-000000';
 
     els.youName.textContent = state.myName;
     els.oppName.textContent = state.oppName;
@@ -924,8 +936,8 @@
         botDelay: 70,
         ghost: false,
         onTopOut: () => {
-          // бот забил стакан — победа игрока
-          finishLocal('topout', 'me');
+          // бот забил стакан — он просто ждёт, пока игрок доиграет
+          state.oppDead = true;
         },
       });
       state.oppGame = bot;
@@ -1001,6 +1013,7 @@
 
   function showResult({ winnerId, reason, myScore, oppScore, myLines, oppLines }) {
     state.resultShown = true;
+    setStatus('');
     state.running = false;
     stopLoop();
     const my = state.myGame;
@@ -1014,6 +1027,7 @@
     els.resOppLines.textContent = oppLines + ' ЛИНИЙ';
 
     const reasons = {
+      score: 'ОБА СТАКАНА ЗАКРЫТЫ · СРАВНИВАЕМ ОЧКИ',
       topout: 'Стакан переполнен.',
       leave: 'Соперник покинул матч.',
       disconnect: 'Соперник отключился.',
@@ -1041,8 +1055,11 @@
     }
 
     let rtxt = reasons[reason] || '';
-    if (reason === 'topout' && win === false) rtxt = 'ТВОЙ СТАКАН ПЕРЕПОЛНИЛСЯ';
-    if (reason === 'topout' && win === true) rtxt = 'СОПЕРНИК ЗАБИЛ СТАКАН';
+    if (reason === 'score' || reason === 'topout') {
+      if (win === null) rtxt = 'СЧЁТ РАВНЫЙ';
+      else if (win) rtxt = 'У СОПЕРНИКА МЕНЬШЕ ОЧКОВ';
+      else rtxt = 'У СОПЕРНИКА БОЛЬШЕ ОЧКОВ';
+    }
     els.resultReason.textContent = rtxt;
 
     els.rematchBtn.style.display = state.mode === 'online' ? '' : 'none';
@@ -1144,9 +1161,8 @@
     if (el) el.textContent = data.text;
   });
 
-  socket.on('brokerInfo', (data) => {
-    const g = $('gameNetInfo');
-    if (g && data && data.label) g.textContent = data.label;
+  socket.on('brokerInfo', () => {
+    /* служебную строку в шапке не показываем — все детали в диагностике */
   });
 
   socket.on('connect_error', () => {
@@ -1246,7 +1262,10 @@
     state.oppLevel = data.level || 0;
     state.oppBurn = data.burn || 0;
     if (data.next) state.oppNext = data.next;
+    if (data.dead) state.oppDead = true;
   });
+
+  socket.on('opponentDead', () => { state.oppDead = true; });
 
   socket.on('gameOver', (data) => {
     if (state.mode !== 'online') return;

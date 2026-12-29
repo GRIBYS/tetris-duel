@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.5.0';
+  window.__netBuild = 'v2.5.1';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -87,6 +87,10 @@
     let scores = { mine: 0, opp: 0 };
     let lines = { mine: 0, opp: 0 };
     let finalOpp = null;
+    // Матч не заканчивается по первому топ-ауту: доигрываем, пока не закроются оба стакана.
+    let meDead = false;
+    let oppDead = false;
+    let finishing = false;
     let oppAway = false;
     let silenceWarned = false;
     let lastStateSent = 0;
@@ -1037,6 +1041,7 @@
         lastOppStateAt = Date.now();
         scores.opp = typeof m.score === 'number' ? m.score : scores.opp;
         lines.opp = typeof m.lines === 'number' ? m.lines : lines.opp;
+        if (m.dead) { oppDead = true; maybeFinishBothDead(); }
         fire('opponentState', { from: m.id, board: m.board, piece: m.piece, next: m.next, score: m.score, lines: m.lines, level: m.level, burn: m.burn, dead: m.dead });
       } else if (m.t === 'away') {
         oppAway = true;
@@ -1047,8 +1052,10 @@
         fire('connect', {});
       } else if (m.t === 'hb') {
         /* просто признак жизни */
-      } else if (m.t === 'topout') {
-        if (!ended) endMatch(myId, 'topout');
+      } else if (m.t === 'topout' || m.t === 'dead') {
+        oppDead = true;
+        fire('opponentDead', {});
+        maybeFinishBothDead();
       } else if (m.t === 'final') {
         finalOpp = { score: m.score || 0, lines: m.lines || 0 };
       } else if (m.t === 'rematch') {
@@ -1084,6 +1091,9 @@
       rematchVotes.clear();
       scores = { mine: 0, opp: 0 };
       lines = { mine: 0, opp: 0 };
+      meDead = false;
+      oppDead = false;
+      finishing = false;
       matchEnd = at + duration;
       lastSeen = Date.now();
       lastOppStateAt = 0;
@@ -1145,6 +1155,28 @@
       }, 1500);
     }
 
+    // Оба стакана закрыты — обмениваемся итоговыми очками и сравниваем.
+    function maybeFinishBothDead() {
+      if (!inMatch || ended || finishing) return;
+      if (!meDead || !oppDead) return;
+      finishing = true;
+      const sendFinal = () => publishCtrl({ t: 'final', score: scores.mine, lines: lines.mine });
+      sendFinal();
+      setTimeout(sendFinal, 250);
+      setTimeout(sendFinal, 700);
+      setTimeout(() => {
+        const oppScore = finalOpp ? finalOpp.score : scores.opp;
+        const oppLines = finalOpp ? finalOpp.lines : lines.opp;
+        scores.opp = oppScore;
+        lines.opp = oppLines;
+        let winner;
+        if (scores.mine > oppScore) winner = myId;
+        else if (oppScore > scores.mine) winner = oppId;
+        else winner = 'draw';
+        endMatch(winner, 'score');
+      }, 1600);
+    }
+
     function endMatch(winnerId, reason) {
       if (ended) return;
       ended = true;
@@ -1167,6 +1199,9 @@
       if (!isHost) return;
       scores = { mine: 0, opp: 0 };
       lines = { mine: 0, opp: 0 };
+      meDead = false;
+      oppDead = false;
+      finishing = false;
       inMatch = false;
       ended = false;
       scheduleStart(250);
@@ -1184,6 +1219,9 @@
       ended = false;
       rematchVotes.clear();
       finalOpp = null;
+      meDead = false;
+      oppDead = false;
+      finishing = false;
       hopState = 0;
     }
     let hopState = 0;
@@ -1226,8 +1264,10 @@
           break;
         }
         case 'topOut':
+          meDead = true;
+          publishCtrl({ t: 'dead' });
           publishCtrl({ t: 'topout' });
-          endMatch(oppId, 'topout');
+          maybeFinishBothDead();
           break;
         case 'rematch':
           rematchVotes.add(myId);
