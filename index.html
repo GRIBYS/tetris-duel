@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.8">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.9">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,9 +532,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.8" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.9" title="">·</span></footer>
 
-<script src="config.js?v2.7.8"></script>
+<script src="config.js?v2.7.9"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1051,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.7.8';
+  window.__netBuild = 'v2.7.9';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1705,6 +1705,7 @@ safe-buffer/index.js:
     /* ---------------- прямое P2P-соединение (WebRTC) ---------------- */
     let pc = null, dc = null, p2pReady = false;
     let lastP2PAt = 0;
+    let lastStateReq = 0;
     let p2pRetry = null;
     let p2pAttempts = 0;
 
@@ -1906,6 +1907,7 @@ safe-buffer/index.js:
         mailAge: mbLastPeerStateAt ? Date.now() - mbLastPeerStateAt : -1,
         signal: mbSlot ? 'textdb+mqtt' : 'mqtt',
         recoveries,
+        oppVer,
       };
     }
     net.getStats = stats;
@@ -1913,8 +1915,14 @@ safe-buffer/index.js:
     // Один и тот же конверт (id + mid + ts) уходит во все каналы: во все брокеры,
     // в P2P и в резервный канал. Иначе на каждый канал получался свой mid, дубли
     // не отсекались, и на один оффер гость отвечал несколько раз — P2P ломался.
+    const MY_VER = (function () {
+      try { return (document.querySelector('[data-ver]') || {}).getAttribute ? (document.querySelector('[data-ver]').getAttribute('data-ver') || '?') : '?'; }
+      catch (e) { return '?'; }
+    })();
+    let oppVer = '';
+
     function envelope(obj) {
-      return Object.assign({}, obj, { id: myId, mid: rid(8), ts: Date.now() });
+      return Object.assign({}, obj, { id: myId, mid: rid(8), ts: Date.now(), ver: MY_VER });
     }
     function payloadFor(obj) {
       return JSON.stringify(envelope(obj));
@@ -2057,6 +2065,7 @@ safe-buffer/index.js:
     function onRoomMessage(m) {
       if (!m || m.id === myId) return;
       lastSeen = Date.now();
+      if (m.ver && m.ver !== oppVer) oppVer = m.ver;
 
       if (m.t === 'rtc-offer') {
         onRtcOffer(m);
@@ -2098,6 +2107,9 @@ safe-buffer/index.js:
         fire('connect', {});
       } else if (m.t === 'hb') {
         /* просто признак жизни */
+      } else if (m.t === 'stateReq') {
+        // соперник нас не видит — отдаём свежее состояние немедленно
+        if (lastStateEnv) { publish(lastStateEnv, roomTopic(roomId), 0); mbRelayState(lastStateEnv, true); }
       } else if (m.t === 'topout' || m.t === 'dead') {
         oppDead = true;
         fire('opponentDead', {});
@@ -2237,10 +2249,21 @@ safe-buffer/index.js:
       if (!inMatch || ended) return;
       const silent = Date.now() - lastSeen;
       if (oppAway && silent < AWAY_SILENCE_MS) return;
+      if (inMatch && Date.now() - (lastOppStateAt || matchStartedAt) > 5000 &&
+          Date.now() - lastStateReq > 3000) {
+        lastStateReq = Date.now();
+        publishCtrl({ t: 'stateReq' });
+      }
       if (silent > SILENCE_WARN_MS) {
         if (!silenceWarned) {
           silenceWarned = true;
-          fire('warn', { text: 'Связь с соперником просела — восстанавливаем. Матч продолжается.' });
+          const vnum = (v) => String(v || '').replace(/[^0-9.]/g, '').split('.').reduce((a, x) => a * 1000 + (parseInt(x, 10) || 0), 0);
+          const stale = !oppVer || vnum(oppVer) < vnum(MY_VER);
+          fire('warn', {
+            text: stale
+              ? 'Соперник играет на другой версии — обновите страницу на его устройстве.'
+              : 'Нет данных от соперника — восстанавливаем связь. Матч продолжается.',
+          });
         }
         recoverLink();
       }
@@ -2416,7 +2439,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.7.8';
+  window.__appBuild = 'v2.7.9';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -4141,6 +4164,7 @@ safe-buffer/index.js:
         if (st.brokerList) lines.push('брокеры: ' + st.brokerList);
         if (st.signal) lines.push('знакомство: ' + st.signal);
         if (typeof st.recoveries === 'number') lines.push('переподключений: ' + st.recoveries);
+        lines.push('сборка соперника: ' + (st.oppVer ? 'v' + st.oppVer : 'неизвестна — у него старая версия'));
         lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
         if (typeof st.oppAge === 'number') {
           lines.push('от соперника: ' + (st.oppAge < 0 ? 'ничего не приходило' : st.oppAge + ' мс назад'));
@@ -4328,6 +4352,30 @@ safe-buffer/index.js:
   }
 
   init();
+})();
+
+// GitHub Pages отдаёт index.html с кешем на 10 минут. Из-за этого на втором
+// устройстве (особенно на телефоне) остаётся старая сборка — и два игрока говорят
+// на разных протоколах: один шлёт данные только по прямому каналу, второй их не видит.
+(function versionWatch() {
+  try {
+    const el = document.querySelector('[data-ver]');
+    const mine = el ? (el.getAttribute('data-ver') || '') : '';
+    const url = new URL(window.location.href);
+    if (!mine || mine === 'dev' || url.searchParams.has('v')) return;
+    setTimeout(() => {
+      fetch('ver.txt?r=' + Date.now(), { cache: 'no-store' })
+        .then((r) => (r.ok ? r.text() : ''))
+        .then((t) => {
+          const v = String(t || '').trim();
+          if (v && v !== mine) {
+            url.searchParams.set('v', v.replace(/[^0-9]/g, '') || '1');
+            window.location.replace(url.toString());
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+  } catch (e) {}
 })();
 
 </script>
