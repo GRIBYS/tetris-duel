@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.4.1';
+  window.__netBuild = 'v2.4.3';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -41,7 +41,7 @@
   const roomTopic = (id) => NS + '/room/' + id;
 
   const HELLO_MS = 1200;
-  const STATE_MS = 400;
+  const STATE_MS = 250;
   const HB_MS = 5000;
   const SILENCE_WARN_MS = 15000;
   const SILENCE_MS = 45000;
@@ -241,7 +241,7 @@
     const TDB_POLL_MS = 900;       // опрос, пока P2P не поднялся
     const TDB_POLL_IDLE_MS = 3000; // опрос после установления P2P
     const TDB_POLL_LIVE_MS = 1200; // опрос, когда P2P не поднялся и ходы идут через резерв
-    const TDB_STATE_MS = 650;      // как часто дублируем своё состояние в резервный канал
+    const TDB_STATE_MS = 320;      // как часто дублируем своё состояние в резервный канал
     const TDB_FRESH_MS = 300000;   // сообщения старше 5 минут игнорируем
     let mbRoom = null;
     let mbSlot = null;      // моя ячейка (h — хост, g — гость)
@@ -263,6 +263,10 @@
     let matchStartedAt = 0;   // когда начался матч (для «каникул» сторожевого таймера)
     let mbWrites = 0;         // сколько раз успешно записали свою ячейку
     let mbFails = 0;          // сколько раз запись не удалась (сеть/блокировка)
+    let tdbBusy = false;
+    let tdbFailStreak = 0;    // подряд неудачных запросов к textdb
+    let tdbQuietUntil = 0;    // до этого времени канал считаем заблокированным и не трогаем
+    let fbLastEventAt = 0;
     let fbWrites = 0;         // записи во второе хранилище
     let fbFails = 0;
     let fbReads = 0;
@@ -280,11 +284,70 @@
       return fetch(url, o).finally(() => clearTimeout(t));
     }
 
+    // 5 неудач подряд — канал считаем недоступным на 2 минуты (иначе каждый пакет
+    // ждёт таймаута и тормозит остальные каналы)
+    function tdbQuiet() {
+      if (Date.now() < tdbQuietUntil) return true;
+      if (tdbFailStreak >= 5) {
+        tdbQuietUntil = Date.now() + 120000;
+        tdbFailStreak = 0;
+        return true;
+      }
+      return false;
+    }
+
     const fbPath = (slot) => FB_URL + '/tduel25/' + slot + '.json';
+
+    // Firebase умеет отдавать изменения потоком (server-sent events) — тогда резерв
+    // работает почти мгновенно, без опроса раз в полсекунды.
+    let fbStream = null;
+    let fbStreamSlot = null;
+    let fbStreamOk = false;
+
+    function fbCloseStream() {
+      if (fbStream) {
+        try { fbStream.onerror = null; fbStream.close(); } catch (e) {}
+      }
+      fbStream = null;
+      fbStreamSlot = null;
+      fbStreamOk = false;
+    }
+
+    function fbOpenStream(slot) {
+      if (!FB_URL || typeof EventSource === 'undefined' || fbStreamSlot === slot) return;
+      fbCloseStream();
+      let es;
+      try {
+        es = new EventSource(fbPath(slot) + '?print=silent');  // print=silent — без буферизации, события приходят раньше
+      } catch (e) { return; }
+      fbStream = es;
+      fbStreamSlot = slot;
+
+      const handle = (raw) => {
+        let data;
+        try { data = JSON.parse(raw); } catch (e) { return; }
+        if (!data) return;
+        fbStreamOk = true;
+        fbLastEventAt = Date.now();
+        // put с path "/" приходит на каждое изменение ячейки целиком
+        if (data.path !== '/' || data.data == null) return;
+        let val = data.data;
+        if (typeof val === 'string') { mbConsume(val); return; }
+        if (Array.isArray(val)) { mbConsume(JSON.stringify(val)); return; }
+        if (typeof val === 'object') {
+          const arr = Object.keys(val).sort((a, b) => Number(a) - Number(b)).map((k) => val[k]);
+          mbConsume(JSON.stringify(arr));
+        }
+      };
+      es.addEventListener('put', (ev) => handle(ev.data));
+      es.addEventListener('patch', (ev) => handle(ev.data));
+      es.onopen = () => { fbStreamOk = true; };
+      es.onerror = () => { fbStreamOk = false; };  // EventSource переподключится сам
+    }
 
     function fbWrite(slot, value) {
       if (!FB_URL) return;
-      fetchT(fbPath(slot), { method: 'PUT', body: value, cache: 'no-store' }, 6000)
+      fetchT(fbPath(slot) + '?print=silent', { method: 'PUT', body: value, cache: 'no-store' }, 6000)
         .then((r) => { if (r.ok) { fbWrites++; net.stats.sent++; } else fbFails++; })
         .catch(() => { fbFails++; });
     }
@@ -322,6 +385,7 @@
       mbWrites = 0;
       mbReads = 0;
       mbClosed = false;
+      fbOpenStream(mbPeerSlot);
       mbPoll();
       mbSchedule();
     }
@@ -365,9 +429,11 @@
     }
 
     function mbPollDelay() {
+      // поток событий живой — опрос нужен только как страховка
+      if (fbStreamOk && Date.now() - fbLastEventAt < 15000) return 2000;
       // опрос чаще записи и со сдвигом: часть опросов попадает в момент перезаписи
       // ячейки и возвращает пустоту, поэтому «лишние» попытки не пропадают зря
-      if (dataStalled() || p2pSuspect) return 450 + Math.floor(Math.random() * 250);
+      if (dataStalled() || p2pSuspect) return 400 + Math.floor(Math.random() * 200);
       if (p2pReady) return TDB_POLL_IDLE_MS;
       if (inMatch && !ended) return TDB_POLL_LIVE_MS;
       return TDB_POLL_MS;
@@ -392,13 +458,17 @@
       mbFlush();
     }
 
+    // Каналы пишутся НЕЗАВИСИМО. Раньше общий флаг «идёт запись» держал очередь,
+    // пока висел заблокированный textdb: его запрос висел 6 секунд, и Firebase
+    // получал данные раз в 5 секунд — отсюда была задержка в игре.
     function mbFlush() {
       if (mbClosed || !mbSlot) return;
-      if (mbWriting) { mbDirty = true; return; }
-      mbWriting = true;
       const key = mbSlot;
       const value = JSON.stringify(mbOut);
       fbWrite(key, value);
+      if (tdbQuiet()) return;
+
+      tdbBusy = true;
       let req;
       try {
         req = fetchT(TDB_HTTP + '/update', {
@@ -406,18 +476,17 @@
           headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
           body: 'key=' + encodeURIComponent(key) + '&value=' + encodeURIComponent(value),
           cache: 'no-store',
-        }, 6000);
+        }, 4000);
       } catch (e) {
-        mbWriting = false;
+        tdbBusy = false;
         return;
       }
-      req.then((r) => { if (r.ok) { net.stats.sent++; mbWrites++; } else { mbFails++; } })
-        .catch(() => { mbFails++; })
-        .catch(() => {})
-        .then(() => {
-          mbWriting = false;
-          if (mbDirty) { mbDirty = false; mbFlush(); }
-        });
+      req.then((r) => {
+        if (r.ok) { net.stats.sent++; mbWrites++; tdbFailStreak = 0; }
+        else { mbFails++; tdbFailStreak++; }
+      })
+        .catch(() => { mbFails++; tdbFailStreak++; })
+        .then(() => { tdbBusy = false; });
     }
 
     // Когда прямой канал не поднялся (а брокеры у игроков могут быть разные),
@@ -716,6 +785,7 @@
 
     net.selfTest = function selfTest() {
       const tdb = (() => {
+        if (tdbQuiet()) return Promise.resolve({ ok: false, error: 'канал заблокирован (пауза 2 мин)' });
         const key = (TDB_NS + 'probe' + rid(10)).slice(0, 60);
         const value = JSON.stringify({ ts: Date.now() });
         const t0 = Date.now();
@@ -742,7 +812,7 @@
         const key = 'probe' + rid(10);
         const value = JSON.stringify({ ts: Date.now() });
         const t0 = Date.now();
-        return fetchT(fbPath(key), { method: 'PUT', body: value, cache: 'no-store' }, 7000)
+        return fetchT(fbPath(key) + '?print=silent', { method: 'PUT', body: value, cache: 'no-store' }, 7000)
           .then((r) => r.ok)
           .then((ok) => fetchT(fbPath(key) + '?r=' + Date.now(), { cache: 'no-store' }, 7000)
             .then((r) => r.text())
@@ -757,7 +827,7 @@
       return Promise.all([tdb, fb]).then(([a, b2]) => ({
         ok: a.ok || !!(b2 && b2.ok),
         textdb: a,
-        relay2: b2,
+        relay2: b2 && Object.assign({}, b2, { stream: fbStreamOk }),
       }));
     };
 
@@ -778,6 +848,7 @@
         relay2Writes: fbWrites,
         relay2Fails: fbFails,
         relay2Reads: fbReads,
+        relay2Stream: fbStreamOk ? 'поток' : (fbStreamSlot ? 'поток недоступен' : 'нет'),
         queueWrites: mbqWrites,
         queueReads: mbqReads,
         room: roomId,

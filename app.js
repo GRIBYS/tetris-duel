@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.4.1';
+  window.__appBuild = 'v2.4.3';
 
   const COLS = 10, ROWS = 20;
   const MATCH_DURATION_DEFAULT = 3 * 60 * 1000;
@@ -1301,13 +1301,11 @@
     els.codeInput.value = code;
     showScreen('waiting');
     els.waitingText.innerHTML = 'Комната <b>' + code + '</b> создана. Отправь код другу — пусть введёт его в поле «Играть с другом по коду» и нажмёт «Войти».';
-    if (socket.connected) {
-      socket.emit('hostCode', { code: code, name: name });
-    } else {
-      state.pendingRoom = { type: 'host', code: code, name: name };
-      setBanner('Подключаемся к игровому серверу…');
-      if (socket.connect) socket.connect();
-    }
+    // Комнату создаём сразу, даже если брокеры ещё не подключились: знакомство
+    // дублируется резервными каналами (Firebase / textdb), они работают и без MQTT.
+    if (socket.connect) socket.connect();
+    if (!socket.connected) setBanner('Ждём соперника по коду…');
+    socket.emit('hostCode', { code: code, name: name });
   });
 
   els.joinCodeBtn.addEventListener('click', () => {
@@ -1323,13 +1321,9 @@
     state.mode = 'online';
     showScreen('waiting');
     els.waitingText.textContent = 'Подключаемся к комнате ' + code + '…';
-    if (socket.connected) {
-      socket.emit('joinCode', { code: code, name: name });
-    } else {
-      state.pendingRoom = { type: 'join', code: code, name: name };
-      setBanner('Подключаемся к игровому серверу…');
-      if (socket.connect) socket.connect();
-    }
+    if (socket.connect) socket.connect();
+    if (!socket.connected) setBanner('Подключаемся к комнате…');
+    socket.emit('joinCode', { code: code, name: name });
   });
 
   els.botBtn.addEventListener('click', () => {
@@ -1532,7 +1526,8 @@
         }
         if (st.relay2) {
           lines.push('резерв-2 ' + st.relay2 + ': записано ' + st.relay2Writes + ' · прочитано ' + st.relay2Reads +
-            (st.relay2Fails ? ' · ошибок ' + st.relay2Fails : ''));
+            (st.relay2Fails ? ' · ошибок ' + st.relay2Fails : '') +
+            (st.relay2Stream ? ' · ' + st.relay2Stream : ''));
         } else {
           lines.push('резерв-2: не настроен (можно задать ссылкой вида ?db=https://…firebaseio.com)');
         }
@@ -1558,7 +1553,7 @@
       state.selfTest = 'проверяю…';
       const fmt = (r) => {
         if (!r) return 'не настроен';
-        if (r.ok) return 'OK (' + r.totalMs + ' мс)';
+        if (r.ok) return 'OK (' + r.totalMs + ' мс' + (r.stream ? ', поток' : '') + ')';
         return 'НЕ РАБОТАЕТ: ' + (r.error ? r.error : 'запись ' + (r.wrote ? 'ок' : 'нет') +
           ', чтение ' + (r.read ? 'ок' : 'нет') + (r.body ? ', ответ: ' + r.body : ''));
       };
