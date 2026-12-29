@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.9.2">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.9.3">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -64,10 +64,13 @@ body {
   font-family: var(--font);
   letter-spacing: 0;
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
   -webkit-font-smoothing: none;
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-tap-highlight-color: transparent;
 }
 /* мягкие «сканлайны» как на кинескопе */
 body::after {
@@ -80,7 +83,13 @@ button { cursor: pointer; }
 .container { flex: 1; width: 100%; max-width: 1080px; margin: 0 auto; padding: 18px 12px 24px; display: flex; flex-direction: column; }
 .screen { display: none; }
 .screen.active { display: block; }
-#screen-game.active { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.screen {
+  padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+}
+#screen-game.active {
+  display: flex; flex-direction: column; flex: 1; min-height: 0;
+  height: 100dvh; max-height: 100dvh; overflow: hidden;
+}
 
 /* ===== Общие элементы ===== */
 .lbl { font-size: 10px; color: #cfcfcf; letter-spacing: 1px; line-height: 1.6; margin-bottom: 3px; }
@@ -201,7 +210,7 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
   display: none; width: 100%; margin: 12px auto 0; flex: 1; min-height: 0;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   grid-template-rows: repeat(3, minmax(52px, 1fr));
-  gap: 10px; padding: 0 2px 4px;
+  gap: 10px; padding: 0 2px calc(6px + env(safe-area-inset-bottom, 0px));
 }
 .tc {
   position: relative; background: #0a0a0a; border: 1px solid var(--line);
@@ -532,9 +541,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.9.2" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.9.3" title="">·</span></footer>
 
-<script src="config.js?v2.9.2"></script>
+<script src="config.js?v2.9.3"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1060,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.9.2';
+  window.__netBuild = 'v2.9.3';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1729,6 +1738,21 @@ safe-buffer/index.js:
     let lastP2PAt = 0;
     let lastStateReq = 0;
     let roomWatch = null;
+    let announceTimer = null;
+
+    // Пока матч не начался, напоминаем о себе в комнате каждые 1.5 с: первый пакет
+    // легко теряется (разные брокеры, мобильная сеть), и тогда соперник «мелькал»
+    // и снова уходил в поиск.
+    function startAnnounce() {
+      if (announceTimer) clearInterval(announceTimer);
+      const t0 = Date.now();
+      announceTimer = setInterval(() => {
+        if (inMatch || ended || !roomId || Date.now() - t0 > 20000) {
+          clearInterval(announceTimer); announceTimer = null; return;
+        }
+        publishCtrl({ t: isHost ? 'host-open' : 'join', name: myName });
+      }, 1500);
+    }
 
     // Комната из поиска должна «ожить» за считанные секунды. Если соперник так и не
     // появился (например, нас занесло старым приглашением в мёртвую комнату) —
@@ -2064,7 +2088,8 @@ safe-buffer/index.js:
       mbqStop();
       mbStart(roomId);
       publishCtrl({ t: host ? 'host-open' : 'join', name: myName });
-      watchAutoRoom(12);
+      startAnnounce();
+      watchAutoRoom(15);
     }
     function hostRoom(other) {
       invited = true;
@@ -2077,7 +2102,8 @@ safe-buffer/index.js:
       mbStart(roomId);
       publish({ t: 'invite', to: other.id, name: myName, room: roomId }, QUEUE, 0);
       mbqAnnounce(roomId, other.id);
-      watchAutoRoom(10);
+      startAnnounce();
+      watchAutoRoom(15);
       publishCtrl({ t: 'join', name: myName });
       stopSearch();
     }
@@ -2093,7 +2119,8 @@ safe-buffer/index.js:
       mbqStop();
       mbStart(roomId);
       publishCtrl({ t: 'join', name: myName });
-      watchAutoRoom(10);
+      startAnnounce();
+      watchAutoRoom(15);
     }
 
     function hostCodeRoom(code, name) {
@@ -2250,6 +2277,7 @@ safe-buffer/index.js:
     function applyStart(at, duration, seed) {
       if (inMatch && !ended) return;
       if (startWatch) { clearInterval(startWatch); startWatch = null; }
+      if (announceTimer) { clearInterval(announceTimer); announceTimer = null; }
       stopSearch();
       mbqStop();
       ended = false;
@@ -2430,6 +2458,7 @@ safe-buffer/index.js:
       finishing = false;
       hopState = 0;
       if (roomWatch) { clearTimeout(roomWatch); roomWatch = null; }
+      if (announceTimer) { clearInterval(announceTimer); announceTimer = null; }
       if (startRetry) { clearInterval(startRetry); startRetry = null; }
       if (startWatch) { clearInterval(startWatch); startWatch = null; }
       pendingStart = null;
@@ -2539,7 +2568,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.9.2';
+  window.__appBuild = 'v2.9.3';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -3773,6 +3802,8 @@ window.addEventListener('unhandledrejection', (e) => {
 
   socket.on('queueSize', (data) => {
     if (state.pendingRoom || !state.mode) return;
+    // соперник уже найден — не перебиваем строку «СОПЕРНИК: …» очередью
+    if (state.roomId) return;
     if (!els.screens.waiting.classList.contains('active')) return;
     const n = (data && data.count) || 0;
     if (n > 0) {
@@ -3799,6 +3830,7 @@ window.addEventListener('unhandledrejection', (e) => {
   });
 
   socket.on('waiting', () => {
+    if (state.roomId) return;          // уже нашли соперника — не сбрасываем текст
     showScreen('waiting');
     els.waitingText.textContent = 'ЖДЁМ СОПЕРНИКА';
   });
