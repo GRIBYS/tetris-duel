@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.2">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.4">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -388,7 +388,6 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
         <div class="ctrl-row" data-act="rotateCCW"><span>ПОВОРОТ НАЗАД</span><b class="ctrl-key">—</b></div>
         <div class="ctrl-row" data-act="drop"><span>СБРОС</span><b class="ctrl-key">—</b></div>
         <button id="resetKeysBtn" class="btn btn-small">ВЕРНУТЬ ПО УМОЛЧАНИЮ</button>
-        <div class="ctrl-hint">ГЕЙМПАД: A — ПОВОРОТ · B — СБРОС · КРЕСТОВИНА ИЛИ СТИК — ДВИЖЕНИЕ</div>
       </div>
       <div class="controls-box device-touch">
         <div class="lbl">УПРАВЛЕНИЕ</div>
@@ -403,7 +402,6 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
         <div class="stat"><span id="statBest">0</span><small>РЕКОРД</small></div>
       </div>
     </div>
-    <p class="seo-text">Тетрис Дуэль — классический тетрис 1 на 1 в браузере. Играть онлайн бесплатно и без установки: у обоих игроков одинаковые фигуры, очки начисляются только за сожжённые линии, а рекорд попадает в таблицу лидеров. Работает на компьютере, телефоне и с геймпадом.</p>
   </section>
 
   <!-- ОЖИДАНИЕ -->
@@ -533,9 +531,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.2" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.4" title="">·</span></footer>
 
-<script src="config.js?v2.7.2"></script>
+<script src="config.js?v2.7.4"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1052,7 +1050,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.7.2';
+  window.__netBuild = 'v2.7.4';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -2350,7 +2348,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.7.2';
+  window.__appBuild = 'v2.7.4';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -3711,13 +3709,13 @@ safe-buffer/index.js:
     // знакомство дублируется резервным каналом (textdb.online), так что поиск
     // работает и при полностью недоступных MQTT-брокерах.
     state.pendingSearch = true;
-    setBanner('Ищем соперника…');
     if (socket.connect) socket.connect();
     state.pendingSearch = false;
     socket.emit('findMatch', { name });
   });
 
   els.cancelQueueBtn.addEventListener('click', () => {
+    setBanner('');
     state.pendingSearch = false;
     state.pendingRoom = null;
     socket.emit('cancelQueue');
