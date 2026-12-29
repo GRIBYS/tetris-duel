@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.8.2">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.8.4">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,9 +532,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.8.2" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.8.4" title="">·</span></footer>
 
-<script src="config.js?v2.8.2"></script>
+<script src="config.js?v2.8.4"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1051,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.8.2';
+  window.__netBuild = 'v2.8.4';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1590,7 +1590,7 @@ safe-buffer/index.js:
     // в «окно» (ключ, меняющийся каждые 8 секунд) и читают текущее и прошлое окно.
     // Правило пары то же, что и в MQTT: комнату создаёт тот, у кого id меньше.
     const TDBQ_MS = 8000;
-    const TDBQ_POLL_MS = 2000;
+    const TDBQ_POLL_MS = 1200;
     let mbqOut = [];
     let mbqSeq = Date.now();
     let mbqTimer = null;
@@ -1612,6 +1612,7 @@ safe-buffer/index.js:
     }
 
     function mbqStop() {
+      try { fetchT(fbPath('q/' + myId), { method: 'DELETE', cache: 'no-store' }, 3000).catch(() => {}); } catch (e) {}
       mbqClosed = true;
       clearTimeout(mbqTimer);
       mbqTimer = null;
@@ -1628,6 +1629,8 @@ safe-buffer/index.js:
       if (mbqClosed || !mbqOut.length) return;
       mbqWrites++;
       const body = JSON.stringify(mbqOut);
+      // Главный канал подбора: у каждого своя ячейка в общем узле q.
+      fbWrite('q/' + myId, body);
       const now = mbqBucket();
       const list = windows === 2 ? [now, now - 1] : [now];
       list.forEach((bk) => {
@@ -1645,15 +1648,24 @@ safe-buffer/index.js:
 
     function mbqCycle() {
       if (mbqClosed) return;
+      // узел q: ключ — id игрока, значение — его последние сообщения
+      fbRead('q', (txt) => {
+        let node;
+        try { node = JSON.parse(txt); } catch (e) { return; }
+        if (!node) return;
+        if (Array.isArray(node)) { node.forEach(mbqHandle); return; }
+        Object.keys(node).forEach((k) => {
+          if (k === myId) return;
+          let v = node[k];
+          if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return; } }
+          if (Array.isArray(v)) v.forEach(mbqHandle);
+          else if (v && typeof v === 'object') mbqHandle(v);
+        });
+      });
       const bks = [mbqBucket(), mbqBucket() - 1];
       const reads = bks.map((bk) => {
         try {
-          fbRead(mbqKey(bk), (txt) => {
-            let arr2;
-            try { arr2 = JSON.parse(txt); } catch (e) { return; }
-            if (Array.isArray(arr2)) arr2.forEach(mbqHandle);
-          });
-          return fetchT(TDB_HTTP + '/' + encodeURIComponent(mbqKey(bk)), { cache: 'no-store' }, 5000)
+          return fetchT(TDB_HTTP + '/' + encodeURIComponent(mbqKey(bk)) + '?r=' + Date.now().toString(36), { cache: 'no-store' }, 5000)
             .then((r) => (r.ok ? r.text() : ''))
             .catch(() => '');
         } catch (e) { return Promise.resolve(''); }
@@ -2491,7 +2503,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.8.2';
+  window.__appBuild = 'v2.8.4';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -3558,6 +3570,7 @@ window.addEventListener('unhandledrejection', (e) => {
   }
 
   function showResult({ winnerId, reason, myScore, oppScore, myLines, oppLines }) {
+    state.netStatusText = '';   // «Матч идёт» не должно висеть в диагностике после игры
     state.resultShown = true;
     setStatus('');
     state.running = false;
