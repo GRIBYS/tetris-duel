@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.5.2';
+  window.__netBuild = 'v2.6.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -96,6 +96,7 @@
     let lastStateSent = 0;
     let pendingStart = null;
     let timeEndTimer = null;
+    let matchSeed = 0;
     // Матч идёт без ограничения по времени: до первого переполненного стакана.
     const NO_TIME_LIMIT = 24 * 60 * 60 * 1000;
     let hbTimer = null, silenceTimer = null, helloTimer = null;
@@ -1030,12 +1031,12 @@
       if (m.t === 'join' || m.t === 'host-open') {
         if (oppId !== m.id) { oppId = m.id; oppName = m.name || oppName; }
         if (!inMatch && !ended) {
-          fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration: NO_TIME_LIMIT });
+          fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration: NO_TIME_LIMIT, seed: matchSeed });
           if (isHost) scheduleStart(400);
         }
       } else if (m.t === 'start') {
         if (m.name) oppName = m.name;
-        applyStart(m.at, m.duration || NO_TIME_LIMIT);
+        applyStart(m.at, m.duration || NO_TIME_LIMIT, m.seed);
       } else if (m.t === 'state') {
         if (!inMatch || ended) return;
         lastOppStateAt = Date.now();
@@ -1068,18 +1069,30 @@
       }
     }
 
+    // Одна и та же последовательность фигур у обоих игроков: хост придумывает
+    // зерно и присылает его в сообщении «start». Если поля нет (старый клиент),
+    // оба считают зерно из номера комнаты и времени старта — получится одно и то же.
+    function seedFor(at, seed) {
+      if (typeof seed === 'number' && seed) return seed >>> 0;
+      let h = 2166136261;
+      const src = String(roomId || '') + '|' + at;
+      for (let i = 0; i < src.length; i++) h = Math.imul(h ^ src.charCodeAt(i), 16777619) >>> 0;
+      return h >>> 0;
+    }
+
     function scheduleStart(delay) {
       if (pendingStart) clearTimeout(pendingStart);
       pendingStart = setTimeout(() => {
         pendingStart = null;
         if (inMatch && !ended) return;
         const at = Date.now() + 1600;
-        publishCtrl({ t: 'start', at, duration: NO_TIME_LIMIT, name: myName });
-        applyStart(at, NO_TIME_LIMIT);
+        const seed = (Math.random() * 2147483647) | 0;
+        publishCtrl({ t: 'start', at, duration: NO_TIME_LIMIT, seed, name: myName });
+        applyStart(at, NO_TIME_LIMIT, seed);
       }, delay);
     }
 
-    function applyStart(at, duration) {
+    function applyStart(at, duration, seed) {
       if (inMatch && !ended) return;
       stopSearch();
       mbqStop();
@@ -1094,6 +1107,7 @@
       meDead = false;
       oppDead = false;
       finishing = false;
+      matchSeed = seedFor(at, seed);
       matchEnd = at + duration;
       lastSeen = Date.now();
       lastOppStateAt = 0;
@@ -1116,7 +1130,7 @@
 
       const wait = Math.max(0, at - Date.now());
       setTimeout(() => {
-        fire('gameStart', { startTime: at, endTime: matchEnd, duration });
+        fire('gameStart', { startTime: at, endTime: matchEnd, duration, seed: matchSeed });
         clearInterval(timeEndTimer);
         timeEndTimer = setInterval(() => {
           if (inMatch && !ended && Date.now() >= matchEnd) { clearInterval(timeEndTimer); finishByTime(); }

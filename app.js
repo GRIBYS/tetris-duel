@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.5.2';
+  window.__appBuild = 'v2.6.0';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -122,6 +122,7 @@
       this.combo = -1;
       this.bag = [];
       this.queue = [];
+      this.random = Math.random;   // переключается на seeded-генератор в setSeed()
       this.piece = null;
       this.pieceX = 0;
       this.pieceY = 0;
@@ -167,12 +168,26 @@
       this.spawn();
     }
 
+    // Одинаковое зерно — одинаковая последовательность фигур у обоих игроков.
+    setSeed(seed) {
+      let a = (seed >>> 0) || 1;
+      this.random = () => {
+        a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      this.bag = [];
+      this.queue = [];
+      return this;
+    }
+
     fillQueue() {
       while (this.queue.length < 5) {
         if (this.bag.length === 0) {
           this.bag = PIECE_KEYS.slice();
           for (let i = this.bag.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
+            const j = Math.floor(this.random() * (i + 1));
             [this.bag[i], this.bag[j]] = [this.bag[j], this.bag[i]];
           }
         }
@@ -548,6 +563,7 @@
       waiting: $('screen-waiting'),
       game: $('screen-game'),
       result: $('screen-result'),
+      board: $('screen-board'),
     },
     nameInput: $('nameInput'),
     onlineBtn: $('onlineBtn'),
@@ -570,6 +586,13 @@
     rematchBtn: $('rematchBtn'), toLobbyBtn: $('toLobbyBtn'), rematchHint: $('rematchHint'),
     statWins: $('statWins'), statLosses: $('statLosses'), statBest: $('statBest'),
     codeInput: $('codeInput'), joinCodeBtn: $('joinCodeBtn'), createCodeBtn: $('createCodeBtn'),
+    // аккаунт
+    authLoggedOut: $('authLoggedOut'), authLoggedIn: $('authLoggedIn'),
+    loginInput: $('loginInput'), passInput: $('passInput'),
+    loginBtn: $('loginBtn'), registerBtn: $('registerBtn'), logoutBtn: $('logoutBtn'),
+    authName: $('authName'), authBest: $('authBest'), authMsg: $('authMsg'),
+    boardBtn: $('boardBtn'), boardList: $('boardList'), boardBackBtn: $('boardBackBtn'),
+    resetKeysBtn: $('resetKeysBtn'), saveMsg: $('saveMsg'),
   };
 
   const state = {
@@ -876,7 +899,7 @@
   }
 
   /* ---------------- Запуск матча ---------------- */
-  function createMyGame() {
+  function createMyGame(seed) {
     if (state.myGame) {
       state.myGame.running = false;
     }
@@ -892,11 +915,15 @@
         setStatus('ТВОЙ СТАКАН ПЕРЕПОЛНЕН · ЖДЁМ СОПЕРНИКА');
       },
     });
+    if (seed) g.setSeed(seed);
     state.myGame = g;
     return g;
   }
 
-  function startMatch({ mode, duration, oppName, myName }) {
+  function startMatch({ mode, duration, oppName, myName, seed }) {
+    // одна и та же последовательность фигур для обоих стаканов
+    const matchSeed = (typeof seed === 'number' && seed) ? (seed >>> 0)
+      : ((Math.random() * 2147483647) | 0);
     state.mode = mode;
     state.oppName = oppName || 'Соперник';
     state.myName = myName || 'Вы';
@@ -925,7 +952,7 @@
     initCanvases();
     showScreen('game');
 
-    const g = createMyGame();
+    const g = createMyGame(matchSeed);
     g.reset();
 
     if (mode === 'bot') {
@@ -940,6 +967,7 @@
           state.oppDead = true;
         },
       });
+      bot.setSeed(matchSeed);
       state.oppGame = bot;
       bot.reset();
     }
@@ -1064,6 +1092,8 @@
 
     els.rematchBtn.style.display = state.mode === 'online' ? '' : 'none';
     els.rematchHint.textContent = '';
+    if (els.saveMsg) els.saveMsg.textContent = '';
+    publishScore(myScore);
     showScreen('result');
     Stats.setBest(myScore);
   }
@@ -1225,6 +1255,7 @@
     startMatch({
       mode: 'online',
       duration: data.duration,
+      seed: data && data.seed,
       oppName: state.oppName,
       myName: state.myName,
     });
@@ -1406,17 +1437,82 @@
     }
   });
 
-  /* ---------------- Клавиатура ---------------- */
-  const keyMap = {
-    ArrowLeft: 'left', ArrowRight: 'right', ArrowDown: 'down',
-    ArrowUp: 'rotate', KeyX: 'rotate', KeyZ: 'rotateCCW',
-    Space: 'drop',
+  /* ---------------- Клавиатура и настройка управления ---------------- */
+  const DEFAULT_KEYS = {
+    left: 'ArrowLeft', right: 'ArrowRight', down: 'ArrowDown',
+    rotate: 'ArrowUp', rotateCCW: 'KeyZ', drop: 'Space',
   };
+  const KEY_LABELS = {
+    ArrowLeft: 'ЛЕВ', ArrowRight: 'ПРАВ', ArrowDown: 'ВНИЗ', ArrowUp: 'ВВЕРХ',
+    Space: 'ПРОБЕЛ', ShiftLeft: 'SHIFT', ShiftRight: 'SHIFT',
+    ControlLeft: 'CTRL', ControlRight: 'CTRL', AltLeft: 'ALT', AltRight: 'ALT',
+    Enter: 'ENTER', Backspace: 'НАЗАД', Tab: 'TAB', Escape: 'ESC',
+    Backquote: 'Ё', Minus: 'МИНУС', Equal: 'РАВНО', Comma: 'ЗАПЯТАЯ', Period: 'ТОЧКА',
+  };
+  function keyLabel(code) {
+    if (!code) return '—';
+    if (KEY_LABELS[code]) return KEY_LABELS[code];
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit\d$/.test(code)) return code.slice(5);
+    if (/^Numpad/.test(code)) return 'NUMPAD ' + code.slice(6);
+    return code.replace(/^Arrow/, '').toUpperCase();
+  }
+
+  const Keys = {
+    map: Object.assign({}, DEFAULT_KEYS),
+    load() {
+      try {
+        const saved = JSON.parse(localStorage.getItem('tdKeys') || '{}');
+        for (const k of Object.keys(DEFAULT_KEYS)) {
+          if (saved && typeof saved[k] === 'string') this.map[k] = saved[k];
+        }
+      } catch (e) {}
+    },
+    save() { try { localStorage.setItem('tdKeys', JSON.stringify(this.map)); } catch (e) {} },
+    reset() { this.map = Object.assign({}, DEFAULT_KEYS); this.save(); renderKeys(); },
+    actionOf(code) {
+      for (const k of Object.keys(this.map)) if (this.map[k] && this.map[k] === code) return k;
+      return null;
+    },
+  };
+  Keys.load();
+
+  let rebinding = null;
+  function renderKeys() {
+    document.querySelectorAll('.ctrl-row').forEach((row) => {
+      const act = row.dataset.act;
+      const val = row.querySelector('.ctrl-key');
+      const on = rebinding === act;
+      row.classList.toggle('listening', on);
+      if (val) val.textContent = on ? 'НАЖМИ КЛАВИШУ' : keyLabel(Keys.map[act]);
+    });
+  }
+  document.querySelectorAll('.ctrl-row').forEach((row) => {
+    row.addEventListener('click', () => {
+      rebinding = row.dataset.act;
+      renderKeys();
+    });
+  });
+  if (els.resetKeysBtn) els.resetKeysBtn.addEventListener('click', () => { rebinding = null; Keys.reset(); });
+  renderKeys();
 
   document.addEventListener('keydown', (e) => {
+    // переназначение клавиши: ловим первое нажатие
+    if (rebinding) {
+      e.preventDefault();
+      if (e.code !== 'Escape') {
+        for (const k of Object.keys(Keys.map)) if (Keys.map[k] === e.code) Keys.map[k] = null;
+        Keys.map[rebinding] = e.code;
+        Keys.save();
+      }
+      rebinding = null;
+      renderKeys();
+      return;
+    }
     if (!state.running) return;
-    if (document.activeElement === els.nameInput) return;
-    const act = keyMap[e.code];
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    const act = Keys.actionOf(e.code);
     if (!act) return;
     e.preventDefault();
     const g = state.myGame;
@@ -1451,7 +1547,7 @@
   });
 
   document.addEventListener('keyup', (e) => {
-    const act = keyMap[e.code];
+    const act = Keys.actionOf(e.code);
     if (!act) return;
     const g = state.myGame;
     if (!g) return;
@@ -1598,6 +1694,126 @@
       else { render(); runSelfTest(); timer = setInterval(render, 500); }
     });
   })();
+
+  /* ---------------- Аккаунты и таблица лидеров ---------------- */
+  function setAuthMsg(text, ok) {
+    if (!els.authMsg) return;
+    els.authMsg.textContent = text || '';
+    els.authMsg.classList.toggle('ok', !!ok);
+  }
+
+  function renderAuth() {
+    const auth = window.TDAuth;
+    const user = auth ? auth.user() : null;
+    const on = !!user;
+    if (els.authLoggedOut) els.authLoggedOut.hidden = on;
+    if (els.authLoggedIn) els.authLoggedIn.hidden = !on;
+    if (on) {
+      if (els.authName) els.authName.textContent = user.login;
+      if (els.authBest) els.authBest.textContent = 'РЕКОРД ' + String(user.best || 0).padStart(6, '0');
+      if (els.nameInput && !els.nameInput.value.trim()) els.nameInput.value = user.login.slice(0, 12);
+    }
+  }
+
+  if (window.TDAuth) {
+    window.TDAuth.init();
+    window.TDAuth.onChange(renderAuth);
+    renderAuth();
+  } else {
+    setAuthMsg('Модуль аккаунтов не загрузился — обнови страницу (Ctrl+F5).');
+  }
+
+  function busyAuth(flag) {
+    [els.loginBtn, els.registerBtn, els.logoutBtn].forEach((b) => { if (b) b.disabled = !!flag; });
+  }
+
+  if (els.loginBtn) els.loginBtn.addEventListener('click', async () => {
+    if (!window.TDAuth) return;
+    Sound.init();
+    setAuthMsg('Вхожу…', true);
+    busyAuth(true);
+    try {
+      const user = await window.TDAuth.login(els.loginInput.value, els.passInput.value);
+      if (els.passInput) els.passInput.value = '';
+      els.nameInput.value = String(user.login).slice(0, 12);
+      setAuthMsg('Вы вошли как ' + user.login, true);
+      renderAuth();
+    } catch (e) {
+      setAuthMsg(e.message || 'Не удалось войти');
+    } finally { busyAuth(false); }
+  });
+
+  if (els.registerBtn) els.registerBtn.addEventListener('click', async () => {
+    if (!window.TDAuth) return;
+    Sound.init();
+    setAuthMsg('Создаю аккаунт…', true);
+    busyAuth(true);
+    try {
+      const user = await window.TDAuth.register(els.loginInput.value, els.passInput.value);
+      if (els.passInput) els.passInput.value = '';
+      els.nameInput.value = String(user.login).slice(0, 12);
+      setAuthMsg('Аккаунт создан: ' + user.login, true);
+      renderAuth();
+    } catch (e) {
+      setAuthMsg(e.message || 'Не удалось создать аккаунт');
+    } finally { busyAuth(false); }
+  });
+
+  if (els.logoutBtn) els.logoutBtn.addEventListener('click', () => {
+    if (window.TDAuth) window.TDAuth.logout();
+    setAuthMsg('');
+    renderAuth();
+  });
+
+  async function openBoard() {
+    showScreen('board');
+    const list = els.boardList;
+    if (!list) return;
+    list.textContent = 'ЗАГРУЖАЕМ…';
+    if (!window.TDAuth) { list.textContent = 'Модуль аккаунтов не загрузился.'; return; }
+    let rows = [];
+    try { rows = await window.TDAuth.top(12); } catch (e) { rows = []; }
+    list.innerHTML = '';
+    if (!rows.length) {
+      const empty = document.createElement('div');
+      empty.className = 'board-empty';
+      empty.textContent = 'Пока пусто. Сыграй матч и сожги линии — рекорд попадёт в таблицу.';
+      list.appendChild(empty);
+      return;
+    }
+    const me = window.TDAuth.user();
+    rows.forEach((row, i) => {
+      const el = document.createElement('div');
+      el.className = 'board-row' + (me && me.login === row.name ? ' me' : '');
+      const rank = document.createElement('span');
+      rank.className = 'rank';
+      rank.textContent = String(i + 1).padStart(2, '0');
+      const name = document.createElement('span');
+      name.className = 'bname';
+      name.textContent = row.name;
+      const best = document.createElement('span');
+      best.className = 'bs';
+      best.textContent = String(row.best || 0).padStart(6, '0');
+      el.appendChild(rank); el.appendChild(name); el.appendChild(best);
+      list.appendChild(el);
+    });
+  }
+
+  if (els.boardBtn) els.boardBtn.addEventListener('click', openBoard);
+  if (els.boardBackBtn) els.boardBackBtn.addEventListener('click', () => showScreen('lobby'));
+
+  // отправить свой результат в таблицу после матча
+  function publishScore(score) {
+    if (!window.TDAuth || !window.TDAuth.user()) return;
+    window.TDAuth.submitScore(score).then((best) => {
+      if (els.saveMsg) {
+        els.saveMsg.textContent = best
+          ? 'ЛИЧНЫЙ РЕКОРД: ' + String(best).padStart(6, '0') + ' · ЕСТЬ В ТАБЛИЦЕ ЛИДЕРОВ'
+          : '';
+      }
+      renderAuth();
+    }).catch(() => {});
+  }
 
   /* ---------------- Инициализация ---------------- */
   function init() {

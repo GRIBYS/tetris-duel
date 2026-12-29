@@ -4,9 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>TETRIS DUEL — дуэль 1 на 1</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.5.2">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.6.0">
 <meta name="description" content="Классическая дуэль в тетрис 1 на 1: два стакана, очки за сожжённые линии, матч до последнего стакана.">
-<link rel="stylesheet" href="style.css?v2.5.2">
+<link rel="stylesheet" href="style.css?v2.6.0">
 </head>
 <body>
 
@@ -21,7 +21,26 @@
     <div class="logo-sub">1 V 1</div>
 
     <div class="lobby">
-      <label class="lbl" for="nameInput">ИМЯ</label>
+      <div class="auth-box">
+        <div id="authLoggedOut">
+          <div class="lbl">ВХОД ИЛИ РЕГИСТРАЦИЯ</div>
+          <input id="loginInput" type="text" maxlength="16" placeholder="ЛОГИН" autocomplete="username" spellcheck="false">
+          <input id="passInput" type="password" maxlength="32" placeholder="ПАРОЛЬ" autocomplete="current-password">
+          <div class="two-col">
+            <button id="loginBtn" class="btn btn-small">ВОЙТИ</button>
+            <button id="registerBtn" class="btn btn-small btn-you">СОЗДАТЬ</button>
+          </div>
+        </div>
+        <div id="authLoggedIn" hidden>
+          <div class="lbl">ИГРОК</div>
+          <div class="auth-name" id="authName">—</div>
+          <div class="auth-best" id="authBest">РЕКОРД 000000</div>
+          <button id="logoutBtn" class="btn btn-small">ВЫЙТИ</button>
+        </div>
+        <p id="authMsg" class="auth-msg"></p>
+      </div>
+
+      <label class="lbl" for="nameInput">ИМЯ В МАТЧЕ</label>
       <input id="nameInput" type="text" maxlength="12" placeholder="ИГРОК" autocomplete="off" spellcheck="false">
 
       <button id="onlineBtn" class="btn btn-you">ИГРАТЬ 1 НА 1</button>
@@ -38,13 +57,18 @@
 
       <div class="sep"></div>
 
-      <div class="keys">
-        <span><b>ВЛЕВО</b> <b>ВПРАВО</b> движение</span>
-        <span><b>ВНИЗ</b> ускорить падение</span>
-        <span><b>ВВЕРХ</b> или <b>X</b> поворот</span>
-        <span><b>Z</b> поворот назад</span>
-        <span><b>ПРОБЕЛ</b> сброс</span>
+      <div class="controls-box">
+        <div class="lbl">УПРАВЛЕНИЕ · КЛИК ПО СТРОКЕ</div>
+        <div class="ctrl-row" data-act="left"><span>ВЛЕВО</span><b class="ctrl-key">—</b></div>
+        <div class="ctrl-row" data-act="right"><span>ВПРАВО</span><b class="ctrl-key">—</b></div>
+        <div class="ctrl-row" data-act="down"><span>ВНИЗ</span><b class="ctrl-key">—</b></div>
+        <div class="ctrl-row" data-act="rotate"><span>ПОВОРОТ</span><b class="ctrl-key">—</b></div>
+        <div class="ctrl-row" data-act="rotateCCW"><span>ПОВОРОТ НАЗАД</span><b class="ctrl-key">—</b></div>
+        <div class="ctrl-row" data-act="drop"><span>СБРОС</span><b class="ctrl-key">—</b></div>
+        <button id="resetKeysBtn" class="btn btn-small">ВЕРНУТЬ ПО УМОЛЧАНИЮ</button>
       </div>
+
+      <button id="boardBtn" class="btn">ТАБЛИЦА ЛИДЕРОВ</button>
 
       <div class="stats-row">
         <div class="stat"><span id="statWins">0</span><small>ПОБЕД</small></div>
@@ -144,6 +168,15 @@
     <div id="matchStatus" class="match-status"></div>
   </section>
 
+  <!-- ТАБЛИЦА ЛИДЕРОВ -->
+  <section id="screen-board" class="screen">
+    <div class="board-page">
+      <div class="wait-title">ТАБЛИЦА ЛИДЕРОВ</div>
+      <div id="boardList" class="board-list"></div>
+      <button id="boardBackBtn" class="btn btn-small">НАЗАД</button>
+    </div>
+  </section>
+
   <!-- РЕЗУЛЬТАТ -->
   <section id="screen-result" class="screen">
     <div class="result">
@@ -167,15 +200,18 @@
         <button id="toLobbyBtn" class="btn btn-ghost">В МЕНЮ</button>
       </div>
       <p id="rematchHint" class="hint"></p>
+      <p id="saveMsg" class="hint"></p>
     </div>
   </section>
 
 </main>
 
-<footer class="footer">TETRIS DUEL &nbsp;·&nbsp; <span id="appVersion" class="ver-click" title="Диагностика">сборка v2.5.2</span></footer>
+<footer class="footer">TETRIS DUEL &nbsp;·&nbsp; <span id="appVersion" class="ver-click" title="Диагностика">сборка v2.6.0</span></footer>
 
-<script src="vendor/mqtt.min.js?v2.5.2"></script>
-<script src="net-mqtt.js?v2.5.2"></script>
-<script src="app.js?v2.5.2"></script>
+<script src="auth.js?v2.6.0"></script>
+<script src="vendor/mqtt.min.js?v2.6.0"></script>
+<script src="net-mqtt.js?v2.6.0"></script>
+<script src="auth.js?v2.6.0"></script>
+<script src="app.js?v2.6.0"></script>
 </body>
 </html>
