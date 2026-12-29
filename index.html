@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.6">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.7">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,9 +532,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.6" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.7" title="">·</span></footer>
 
-<script src="config.js?v2.7.6"></script>
+<script src="config.js?v2.7.7"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1051,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.7.6';
+  window.__netBuild = 'v2.7.7';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1074,8 +1074,8 @@ safe-buffer/index.js:
   const HELLO_MS = 1200;
   const STATE_MS = 250;
   const HB_MS = 5000;
-  const SILENCE_WARN_MS = 15000;
-  const SILENCE_MS = 45000;
+  const SILENCE_WARN_MS = 8000;
+  const SILENCE_MS = 90000;
   const AWAY_SILENCE_MS = 180000;
   const PAIR_DELAY = 900;
 
@@ -1900,6 +1900,7 @@ safe-buffer/index.js:
         mailReads: mbReads,
         mailAge: mbLastPeerStateAt ? Date.now() - mbLastPeerStateAt : -1,
         signal: mbSlot ? 'textdb+mqtt' : 'mqtt',
+        recoveries,
       };
     }
     net.getStats = stats;
@@ -2204,16 +2205,38 @@ safe-buffer/index.js:
       }, wait);
     }
 
+    // Связь может «поехать» на одной стороне: брокеры отвалились, поток резерва
+    // закрылся, прямой канал умер. Раньше игрок просто видел «соперник не отвечает»
+    // до конца матча — теперь пробуем поднять каналы заново.
+    let recoveries = 0;
+    let lastRecover = 0;
+
+    function recoverLink() {
+      const now = Date.now();
+      if (now - lastRecover < 8000) return;
+      lastRecover = now;
+      recoveries++;
+      // брокеры: поднять упавшие сессии и обновить подписку на комнату
+      conns.forEach((c) => { try { if (!c.connected && c.client) c.client.reconnect(); } catch (e) {} });
+      if (roomId) subscribeTopic(roomTopic(roomId), 1);
+      // резерв: переоткрыть поток событий и опрос
+      if (roomId && mbSlot) { try { fbCloseStream(); fbOpenStream(mbPeerSlot); } catch (e) {} }
+      // прямой канал
+      if (inMatch && isHost && !p2pReady) { try { setupP2P(true); } catch (e) {} }
+    }
+
     function checkSilence() {
       if (!inMatch || ended) return;
       const silent = Date.now() - lastSeen;
       if (oppAway && silent < AWAY_SILENCE_MS) return;
-      if (silent > SILENCE_MS) {
-        endMatch(myId, 'disconnect');
-      } else if (silent > SILENCE_WARN_MS && !silenceWarned) {
-        silenceWarned = true;
-        fire('warn', { text: 'Соперник не отвечает — проверь его соединение. Матч пока продолжается.' });
+      if (silent > SILENCE_WARN_MS) {
+        if (!silenceWarned) {
+          silenceWarned = true;
+          fire('warn', { text: 'Связь с соперником просела — восстанавливаем. Матч продолжается.' });
+        }
+        recoverLink();
       }
+      if (silent > SILENCE_MS) endMatch(myId, 'disconnect');
     }
 
     function finishByTime() {
@@ -2384,7 +2407,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.7.6';
+  window.__appBuild = 'v2.7.7';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -4108,6 +4131,7 @@ safe-buffer/index.js:
         lines.push('каналов до брокеров: ' + st.brokers + ' · данные: ' + dataVia);
         if (st.brokerList) lines.push('брокеры: ' + st.brokerList);
         if (st.signal) lines.push('знакомство: ' + st.signal);
+        if (typeof st.recoveries === 'number') lines.push('переподключений: ' + st.recoveries);
         lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
         if (typeof st.oppAge === 'number') {
           lines.push('от соперника: ' + (st.oppAge < 0 ? 'ничего не приходило' : st.oppAge + ' мс назад'));
