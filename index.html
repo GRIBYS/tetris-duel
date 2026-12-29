@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.9.0">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.9.2">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,9 +532,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.9.0" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.9.2" title="">·</span></footer>
 
-<script src="config.js?v2.9.0"></script>
+<script src="config.js?v2.9.2"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1051,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.9.0';
+  window.__netBuild = 'v2.9.2';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1612,7 +1612,6 @@ safe-buffer/index.js:
     }
 
     function mbqStop() {
-      try { fetchT(fbPath('q/' + myId), { method: 'DELETE', cache: 'no-store' }, 3000).catch(() => {}); } catch (e) {}
       mbqClosed = true;
       clearTimeout(mbqTimer);
       mbqTimer = null;
@@ -1632,7 +1631,10 @@ safe-buffer/index.js:
       // Главный канал подбора: у каждого своя ячейка в общем узле q.
       fbWrite('q/' + myId, body);
       const now = mbqBucket();
-      const list = windows === 2 ? [now, now - 1] : [now];
+      // Пишем и в соседние корзины: у второго игрока часы могут отличаться на
+      // десяток секунд, и он ищет нас «не в той» корзине. Так его старые сборки
+      // тоже нас видят.
+      const list = windows === 2 ? [now - 1, now, now + 1] : [now - 1, now, now + 1];
       list.forEach((bk) => {
         try {
           fetchT(TDB_HTTP + '/update', {
@@ -1665,7 +1667,19 @@ safe-buffer/index.js:
       // Старый канал (textdb) читаем отдельно и не ждём: он частенько висит по
       // несколько секунд, и раньше из-за этого цикл поиска растягивался — подбор
       // «находился» только через полминуты.
-      [mbqBucket(), mbqBucket() - 1].forEach((bk) => {
+      const b0 = mbqBucket();
+      [b0 - 2, b0 - 1, b0, b0 + 1].forEach((bk) => {
+        // через резерв (Firebase) — быстро, ~1 запрос на корзину
+        fbRead(mbqKey(bk), (txt) => {
+          if (!txt || mbqClosed) return;
+          let arr;
+          try { arr = JSON.parse(txt); } catch (e) { return; }
+          if (typeof arr === 'string') { try { arr = JSON.parse(arr); } catch (e) { return; } }
+          if (Array.isArray(arr)) arr.forEach(mbqHandle);
+        });
+      });
+      // старый textdb — по одной корзине за цикл, чтобы не тормозить поиск
+      [b0].forEach((bk) => {
         try {
           fetchT(TDB_HTTP + '/' + encodeURIComponent(mbqKey(bk)) + '?r=' + Date.now().toString(36), { cache: 'no-store' }, 1500)
             .then((r) => (r.ok ? r.text() : ''))
@@ -2525,7 +2539,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.9.0';
+  window.__appBuild = 'v2.9.2';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -4451,13 +4465,18 @@ window.addEventListener('unhandledrejection', (e) => {
     const el = document.querySelector('[data-ver]');
     const mine = el ? (el.getAttribute('data-ver') || '') : '';
     const url = new URL(window.location.href);
-    if (!mine || mine === 'dev' || url.searchParams.has('v')) return;
+    if (!mine || mine === 'dev') return;
     setTimeout(() => {
       fetch('ver.txt?r=' + Date.now(), { cache: 'no-store' })
         .then((r) => (r.ok ? r.text() : ''))
         .then((t) => {
           const v = String(t || '').trim();
           if (v && v !== mine) {
+            // один раз на версию: иначе можно зациклиться
+            let done = '';
+            try { done = sessionStorage.getItem('tdAutoReload') || ''; } catch (e) {}
+            if (done === v) return;
+            try { sessionStorage.setItem('tdAutoReload', v); } catch (e) {}
             url.searchParams.set('v', v.replace(/[^0-9]/g, '') || '1');
             window.location.replace(url.toString());
           }
