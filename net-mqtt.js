@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.4.0';
+  window.__netBuild = 'v2.4.1';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -222,7 +222,8 @@
     // Второе хранилище для резервного канала: любой REST-сервис вида Firebase
     // Realtime Database (путь + .json, PUT/GET, CORS *). Адрес задаётся один раз
     // ссылкой вида ?db=https://xxx-default-rtdb.firebaseio.com и запоминается.
-    let FB_URL = '';
+    const FB_DEFAULT = 'https://tetris-duel-10100-default-rtdb.europe-west1.firebasedatabase.app';
+    let FB_URL = FB_DEFAULT;
     try {
       const qp = new URLSearchParams((typeof location !== 'undefined' ? location.search : '') || '');
       const q = qp.get('db');
@@ -230,9 +231,9 @@
         FB_URL = String(q).replace(/\/+$/, '');
         try { localStorage.setItem('tdDb', FB_URL); } catch (e) {}
       } else {
-        try { FB_URL = localStorage.getItem('tdDb') || ''; } catch (e) { FB_URL = ''; }
+        try { FB_URL = localStorage.getItem('tdDb') || FB_DEFAULT; } catch (e) { FB_URL = FB_DEFAULT; }
       }
-    } catch (e) { FB_URL = ''; }
+    } catch (e) { FB_URL = FB_DEFAULT; }
 
     const TDB_HTTP = 'https://textdb.online';
     const TDB_NS = 'tduel1v1v23';

@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.4.0';
+  window.__appBuild = 'v2.4.1';
 
   const COLS = 10, ROWS = 20;
   const MATCH_DURATION_DEFAULT = 3 * 60 * 1000;
