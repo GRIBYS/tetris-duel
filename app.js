@@ -761,6 +761,29 @@
     g.strokeRect(x*size+0.5, y*size+0.5, size-1, size-1);
   }
 
+  // Плавная отрисовка фигуры соперника. Пакеты о сопернике приходят раз в 0,4–1,2 с,
+  // и без этого фигура «телепортируется». Дорисовываем движение между пакетами.
+  function sameMatrix(m1, m2) {
+    if (!m1 || !m2 || m1.length !== m2.length) return false;
+    for (let y = 0; y < m1.length; y++) {
+      if (!m1[y] || !m2[y] || m1[y].length !== m2[y].length) return false;
+      for (let x = 0; x < m1[y].length; x++) {
+        if ((m1[y][x] ? 1 : 0) !== (m2[y][x] ? 1 : 0)) return false;
+      }
+    }
+    return true;
+  }
+
+  function oppPiecePos(now) {
+    const p = state.oppPiece;
+    if (!p) return null;
+    const a = state.oppAnim;
+    if (!a) return p;
+    const t = a.dur > 0 ? Math.min(1, (now - a.t0) / a.dur) : 1;
+    if (t >= 1) { state.oppAnim = null; return p; }
+    return { matrix: p.matrix, x: a.fx + (a.tx - a.fx) * t, y: a.fy + (a.ty - a.fy) * t };
+  }
+
   /* ---------------- Игровой цикл ---------------- */
   function loop(ts) {
     if (!state.running) return;
@@ -781,7 +804,7 @@
       state.oppLines = og.lines;
       state.oppLevel = og.level;
     } else if (state.oppBoard) {
-      drawBoard(oppCtx, state.oppBoard, state.oppBlock, state.oppPiece);
+      drawBoard(oppCtx, state.oppBoard, state.oppBlock, oppPiecePos(ts));
     }
 
     updateHUD();
@@ -850,6 +873,9 @@
     state.oppLines = 0;
     state.oppLevel = 1;
     state.oppBoard = emptyBoard();
+    state.oppPiece = null;
+    state.oppAnim = null;
+    state.oppPieceAt = 0;
     state.oppPiece = null;
     state.oppGame = null;
     state.resultShown = false;
@@ -1148,7 +1174,25 @@
       return;
     }
     state.oppBoard = decodeBoard(data.board);
-    state.oppPiece = data.piece || null;
+    const prevPiece = state.oppPiece;
+    const nextPiece = data.piece || null;
+    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    if (prevPiece && nextPiece && sameMatrix(prevPiece.matrix, nextPiece.matrix)) {
+      const cur = oppPiecePos(now) || prevPiece;
+      const dx = nextPiece.x - cur.x;
+      const dy = nextPiece.y - cur.y;
+      // двигаем плавно только «обычные» шаги: влево/вправо/вниз на клетку-две
+      if (Math.abs(dx) <= 3 && dy >= -0.5 && dy <= 4) {
+        const gap = state.oppPieceAt ? Math.min(900, Math.max(220, now - state.oppPieceAt)) : 400;
+        state.oppAnim = { fx: cur.x, fy: cur.y, tx: nextPiece.x, ty: nextPiece.y, t0: now, dur: gap };
+      } else {
+        state.oppAnim = null;
+      }
+    } else {
+      state.oppAnim = null; // новая фигура или сброс — рисуем как есть
+    }
+    state.oppPieceAt = now;
+    state.oppPiece = nextPiece;
     state.oppScore = data.score || 0;
     state.oppLines = data.lines || 0;
     state.oppLevel = data.level || 1;
@@ -1447,6 +1491,9 @@
         }
         if (typeof st.mailWrites === 'number') {
           lines.push('резерв: записано ' + st.mailWrites + ' · прочитано ' + st.mailReads);
+        }
+        if (typeof st.p2pOpen === 'boolean') {
+          lines.push('прямой канал: ' + (st.p2pOpen ? (st.p2pSuspect ? 'открыт, но данные не идут' : 'работает') : 'не установлен'));
         }
         lines.push('последнее сообщение: ' + (st.lastRecvAge < 0 ? '—' : st.lastRecvAge + ' мс назад'));
       }

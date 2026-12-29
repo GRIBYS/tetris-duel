@@ -197,7 +197,7 @@
     const TDB_POLL_MS = 900;       // опрос, пока P2P не поднялся
     const TDB_POLL_IDLE_MS = 3000; // опрос после установления P2P
     const TDB_POLL_LIVE_MS = 1200; // опрос, когда P2P не поднялся и ходы идут через резерв
-    const TDB_STATE_MS = 1200;     // как часто дублируем своё состояние в резервный канал
+    const TDB_STATE_MS = 650;      // как часто дублируем своё состояние в резервный канал
     const TDB_FRESH_MS = 300000;   // сообщения старше 5 минут игнорируем
     let mbRoom = null;
     let mbSlot = null;      // моя ячейка (h — хост, g — гость)
@@ -275,7 +275,9 @@
     }
 
     function mbPollDelay() {
-      if (dataStalled() || p2pSuspect) return 1000;
+      // опрос чаще записи и со сдвигом: часть опросов попадает в момент перезаписи
+      // ячейки и возвращает пустоту, поэтому «лишние» попытки не пропадают зря
+      if (dataStalled() || p2pSuspect) return 450 + Math.floor(Math.random() * 250);
       if (p2pReady) return TDB_POLL_IDLE_MS;
       if (inMatch && !ended) return TDB_POLL_LIVE_MS;
       return TDB_POLL_MS;
@@ -343,7 +345,7 @@
       const key = mbPeerSlot;
       let req;
       try {
-        req = fetch(TDB_HTTP + '/' + encodeURIComponent(key), { cache: 'no-store' });
+        req = fetch(TDB_HTTP + '/' + encodeURIComponent(key) + '?r=' + Date.now().toString(36), { cache: 'no-store' });
       } catch (e) { return; }
       req.then((r) => (r.ok ? r.text() : ''))
         .then((txt) => {
