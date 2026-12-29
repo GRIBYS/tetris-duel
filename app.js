@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.3.6';
+  window.__appBuild = 'v2.4.0';
 
   const COLS = 10, ROWS = 20;
   const MATCH_DURATION_DEFAULT = 3 * 60 * 1000;
@@ -1530,6 +1530,12 @@
           lines.push('резерв: записано ' + st.mailWrites + ' · прочитано ' + st.mailReads +
             (st.mailFails ? ' · ошибок ' + st.mailFails : ''));
         }
+        if (st.relay2) {
+          lines.push('резерв-2 ' + st.relay2 + ': записано ' + st.relay2Writes + ' · прочитано ' + st.relay2Reads +
+            (st.relay2Fails ? ' · ошибок ' + st.relay2Fails : ''));
+        } else {
+          lines.push('резерв-2: не настроен (можно задать ссылкой вида ?db=https://…firebaseio.com)');
+        }
         if (typeof st.queueWrites === 'number' && (st.queueWrites || st.queueReads)) {
           lines.push('поиск через резерв: писал ' + st.queueWrites + ' · читал ' + st.queueReads);
         }
@@ -1550,11 +1556,14 @@
       if (Date.now() - selfTestAt < 5000) return;
       selfTestAt = Date.now();
       state.selfTest = 'проверяю…';
+      const fmt = (r) => {
+        if (!r) return 'не настроен';
+        if (r.ok) return 'OK (' + r.totalMs + ' мс)';
+        return 'НЕ РАБОТАЕТ: ' + (r.error ? r.error : 'запись ' + (r.wrote ? 'ок' : 'нет') +
+          ', чтение ' + (r.read ? 'ок' : 'нет') + (r.body ? ', ответ: ' + r.body : ''));
+      };
       socket.selfTest().then((r) => {
-        state.selfTest = r.ok
-          ? 'OK (запись ' + r.writeMs + ' мс, всего ' + r.totalMs + ' мс)'
-          : 'НЕ РАБОТАЕТ: ' + (r.error ? r.error : 'запись ' + (r.wrote ? 'ок' : 'нет') +
-            ', чтение ' + (r.read ? 'ок' : 'нет') + ', ответ: ' + r.body);
+        state.selfTest = 'резерв: ' + fmt(r.textdb) + ' · резерв-2: ' + fmt(r.relay2);
         render();
       }).catch((e) => { state.selfTest = 'ошибка: ' + e; render(); });
     }

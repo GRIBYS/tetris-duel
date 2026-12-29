@@ -20,17 +20,20 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.3.6';
+  window.__netBuild = 'v2.4.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
   }
 
   const BROKERS = [
+    // порядок = приоритет: сначала те, что чаще проходят в «строгих» сетях
     { label: 'shiftr :443', url: 'wss://public.cloud.shiftr.io', opts: { username: 'public', password: 'public' } },
     { label: 'eclipse :443', url: 'wss://mqtt.eclipseprojects.io:443/mqtt', opts: {} },
     { label: 'HiveMQ :8884', url: 'wss://broker.hivemq.com:8884/mqtt', opts: {} },
     { label: 'EMQX :8084', url: 'wss://broker.emqx.io:8084/mqtt', opts: {} },
+    { label: 'dashboard :8884', url: 'wss://mqtt-dashboard.com:8884/mqtt', opts: {} },
+    { label: 'mosquitto :8081', url: 'wss://test.mosquitto.org:8081/mqtt', opts: {} },
   ];
 
   const NS = 'tetrisduel/v1';
@@ -123,6 +126,7 @@
 
       client.on('connect', () => {
         conn.connected = true;
+        conn.downSince = 0;
         updateStatus();
         // после (пере)подключения заново подписываемся на всё нужное
         desiredTopics.forEach((qos, topic) => client.subscribe(topic, { qos }));
@@ -144,6 +148,7 @@
       });
 
       client.on('close', () => {
+        if (conn.connected || !conn.downSince) conn.downSince = Date.now();
         if (conn.connected) {
           conn.connected = false;
           updateStatus();
@@ -151,6 +156,7 @@
       });
 
       client.on('error', (err) => {
+        if (!conn.downSince) conn.downSince = Date.now();
         console.warn('MQTT ' + b.label + ':', err && err.message);
       });
     }
@@ -177,6 +183,26 @@
     }
     let wasConnected = false;
 
+    // Публичные брокеры то отваливаются, то блокируются на минуту. Без этого
+    // игрок мог остаться с нулём каналов навсегда — и матч «висит» без данных.
+    setInterval(() => {
+      const now = Date.now();
+      conns.forEach((c) => {
+        if (c.connected) return;
+        if (!c.downSince) c.downSince = now;
+        const down = now - c.downSince;
+        if (down > 15000 && c.client) {
+          // давно не поднимается — пересоздаём клиента с нуля
+          try { c.client.end(true); } catch (e) {}
+          c.client = null;
+          c.downSince = now;
+          connectOne(c);
+          return;
+        }
+        if (c.client) { try { c.client.reconnect(); } catch (e) {} }
+      });
+    }, 6000);
+
     function subscribeTopic(topic, qos) {
       desiredTopics.set(topic, qos);
       conns.forEach((c) => { if (c.connected) c.client.subscribe(topic, { qos }); });
@@ -193,6 +219,21 @@
     // простое текстовое хранилище textdb.online: у каждой стороны своя ячейка,
     // запись — POST /update (форма), чтение — GET /<key>. Канал нужен только для
     // знакомства: игровые данные дальше идут напрямую по P2P (или через брокеры).
+    // Второе хранилище для резервного канала: любой REST-сервис вида Firebase
+    // Realtime Database (путь + .json, PUT/GET, CORS *). Адрес задаётся один раз
+    // ссылкой вида ?db=https://xxx-default-rtdb.firebaseio.com и запоминается.
+    let FB_URL = '';
+    try {
+      const qp = new URLSearchParams((typeof location !== 'undefined' ? location.search : '') || '');
+      const q = qp.get('db');
+      if (q) {
+        FB_URL = String(q).replace(/\/+$/, '');
+        try { localStorage.setItem('tdDb', FB_URL); } catch (e) {}
+      } else {
+        try { FB_URL = localStorage.getItem('tdDb') || ''; } catch (e) { FB_URL = ''; }
+      }
+    } catch (e) { FB_URL = ''; }
+
     const TDB_HTTP = 'https://textdb.online';
     const TDB_NS = 'tduel1v1v23';
     const TDB_KEEP = 14;           // сколько последних сообщений держим в ячейке
@@ -221,9 +262,43 @@
     let matchStartedAt = 0;   // когда начался матч (для «каникул» сторожевого таймера)
     let mbWrites = 0;         // сколько раз успешно записали свою ячейку
     let mbFails = 0;          // сколько раз запись не удалась (сеть/блокировка)
+    let fbWrites = 0;         // записи во второе хранилище
+    let fbFails = 0;
+    let fbReads = 0;
     let mbqWrites = 0;        // записи в очередь поиска
     let mbqReads = 0;         // чтения из очереди поиска
     let mbReads = 0;          // сколько раз прочитали что-то новое из ячейки соперника
+
+    // Запрос с жёстким таймаутом. В части сетей запросы к текстовому хранилищу не
+    // отвечают вовсе (не ошибка, а тишина) — без таймаута канал «залипал» навсегда.
+    function fetchT(url, opts, ms) {
+      if (typeof AbortController === 'undefined') return fetch(url, opts);
+      const ctl = new AbortController();
+      const t = setTimeout(() => { try { ctl.abort(); } catch (e) {} }, ms || 6000);
+      const o = Object.assign({}, opts, { signal: ctl.signal });
+      return fetch(url, o).finally(() => clearTimeout(t));
+    }
+
+    const fbPath = (slot) => FB_URL + '/tduel25/' + slot + '.json';
+
+    function fbWrite(slot, value) {
+      if (!FB_URL) return;
+      fetchT(fbPath(slot), { method: 'PUT', body: value, cache: 'no-store' }, 6000)
+        .then((r) => { if (r.ok) { fbWrites++; net.stats.sent++; } else fbFails++; })
+        .catch(() => { fbFails++; });
+    }
+
+    function fbRead(slot, onText) {
+      if (!FB_URL) return;
+      fetchT(fbPath(slot) + '?r=' + Date.now().toString(36), { cache: 'no-store' }, 5000)
+        .then((r) => (r.ok ? r.text() : ''))
+        .then((txt) => {
+          if (!txt || txt === 'null') return;
+          fbReads++;
+          onText(txt);
+        })
+        .catch(() => {});
+    }
 
     function mbKey(room, slot) {
       const clean = String(room || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
@@ -322,15 +397,15 @@
       mbWriting = true;
       const key = mbSlot;
       const value = JSON.stringify(mbOut);
+      fbWrite(key, value);
       let req;
       try {
-        req = fetch(TDB_HTTP + '/update', {
+        req = fetchT(TDB_HTTP + '/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
           body: 'key=' + encodeURIComponent(key) + '&value=' + encodeURIComponent(value),
           cache: 'no-store',
-          keepalive: true,
-        });
+        }, 6000);
       } catch (e) {
         mbWriting = false;
         return;
@@ -360,15 +435,22 @@
       const key = mbPeerSlot;
       let req;
       try {
-        req = fetch(TDB_HTTP + '/' + encodeURIComponent(key) + '?r=' + Date.now().toString(36), { cache: 'no-store' });
+        req = fetchT(TDB_HTTP + '/' + encodeURIComponent(key) + '?r=' + Date.now().toString(36), { cache: 'no-store' }, 5000);
       } catch (e) { return; }
+      fbRead(key, (txt) => { if (!mbClosed && mbPeerSlot === key) mbConsume(txt); });
       req.then((r) => (r.ok ? r.text() : ''))
         .then((txt) => {
           if (!txt || mbClosed || mbPeerSlot !== key) return;
-          let arr;
-          try { arr = JSON.parse(txt); } catch (e) { return; }
-          if (!Array.isArray(arr)) return;
-          arr.forEach((m) => {
+          mbConsume(txt);
+        })
+        .catch(() => {});
+    }
+
+    function mbConsume(txt) {
+      let arr;
+      try { arr = JSON.parse(txt); } catch (e) { return; }
+      if (!Array.isArray(arr)) return;
+      arr.forEach((m) => {
             if (!m || typeof m !== 'object') return;
             const seq = typeof m.seq === 'number' ? m.seq : 0;
             if (seq) {
@@ -385,10 +467,8 @@
             mbReads++;
             net.stats.recv++;
             net.stats.lastRecvAt = Date.now();
-            onRoomMessage(m);
-          });
-        })
-        .catch(() => {});
+        onRoomMessage(m);
+      });
     }
 
     /* ---------------- textdb.online: очередь поиска случайного соперника ---------------- */
@@ -439,12 +519,13 @@
       const list = windows === 2 ? [now, now - 1] : [now];
       list.forEach((bk) => {
         try {
-          fetch(TDB_HTTP + '/update', {
+          fetchT(TDB_HTTP + '/update', {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
             body: 'key=' + encodeURIComponent(mbqKey(bk)) + '&value=' + encodeURIComponent(body),
             cache: 'no-store',
-          }).catch(() => {});
+          }, 5000).catch(() => {});
+          fbWrite(mbqKey(bk), body);
         } catch (e) {}
       });
     }
@@ -454,7 +535,12 @@
       const bks = [mbqBucket(), mbqBucket() - 1];
       const reads = bks.map((bk) => {
         try {
-          return fetch(TDB_HTTP + '/' + encodeURIComponent(mbqKey(bk)), { cache: 'no-store' })
+          fbRead(mbqKey(bk), (txt) => {
+            let arr2;
+            try { arr2 = JSON.parse(txt); } catch (e) { return; }
+            if (Array.isArray(arr2)) arr2.forEach(mbqHandle);
+          });
+          return fetchT(TDB_HTTP + '/' + encodeURIComponent(mbqKey(bk)), { cache: 'no-store' }, 5000)
             .then((r) => (r.ok ? r.text() : ''))
             .catch(() => '');
         } catch (e) { return Promise.resolve(''); }
@@ -620,32 +706,64 @@
     net.stats = { sent: 0, recv: 0, lastRecvAt: 0 };
     // Самопроверка резервного канала: записываем пробное значение и сразу читаем его
     // обратно. По ней сразу видно, доступен ли textdb.online из сети игрока.
-    net.selfTest = function selfTest() {
-      const key = (TDB_NS + 'probe' + rid(10)).slice(0, 60);
-      const value = JSON.stringify({ ts: Date.now() });
-      const t0 = Date.now();
-      const post = fetch(TDB_HTTP + '/update', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: 'key=' + encodeURIComponent(key) + '&value=' + encodeURIComponent(value),
-        cache: 'no-store',
-      }).then((r) => r.text()).then((txt) => {
-        let ok = false;
-        try { ok = JSON.parse(txt).status === 1; } catch (e) { ok = false; }
-        return ok;
-      });
-      return post.then((ok) => {
-        const wMs = Date.now() - t0;
-        return fetch(TDB_HTTP + '/' + encodeURIComponent(key) + '?r=' + Date.now(), { cache: 'no-store' })
-          .then((r) => (r.ok ? r.text() : 'HTTP ' + r.status))
-          .then((txt) => {
-            const rMs = Date.now() - t0;
-            let back = false;
-            try { back = JSON.parse(txt).ts === JSON.parse(value).ts; } catch (e) { back = false; }
-            return { ok: ok && back, wrote: ok, read: back, writeMs: wMs, totalMs: rMs, body: String(txt).slice(0, 60) };
-          });
-      }).catch((e) => ({ ok: false, error: String(e && e.message ? e.message : e) }));
+    net.setRelay2 = function setRelay2(url) {
+      const clean = String(url || '').trim().replace(/\/+$/, '');
+      FB_URL = clean;
+      try { if (clean) localStorage.setItem('tdDb', clean); else localStorage.removeItem('tdDb'); } catch (e) {}
+      return FB_URL;
     };
+
+    net.selfTest = function selfTest() {
+      const tdb = (() => {
+        const key = (TDB_NS + 'probe' + rid(10)).slice(0, 60);
+        const value = JSON.stringify({ ts: Date.now() });
+        const t0 = Date.now();
+        return fetchT(TDB_HTTP + '/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          body: 'key=' + encodeURIComponent(key) + '&value=' + encodeURIComponent(value),
+          cache: 'no-store',
+        }, 7000).then((r) => r.text()).then((txt) => {
+          let ok = false;
+          try { ok = JSON.parse(txt).status === 1; } catch (e) { ok = false; }
+          const wMs = Date.now() - t0;
+          return fetchT(TDB_HTTP + '/' + encodeURIComponent(key) + '?r=' + Date.now(), { cache: 'no-store' }, 7000)
+            .then((r) => (r.ok ? r.text() : 'HTTP ' + r.status))
+            .then((txt2) => {
+              let back = false;
+              try { back = JSON.parse(txt2).ts === JSON.parse(value).ts; } catch (e2) { back = false; }
+              return { ok: ok && back, writeMs: wMs, totalMs: Date.now() - t0, wrote: ok, read: back, body: String(txt2).slice(0, 50) };
+            });
+        }).catch((e) => ({ ok: false, error: friendlyNetError(e) }));
+      })();
+
+      const fb = !FB_URL ? Promise.resolve(null) : (() => {
+        const key = 'probe' + rid(10);
+        const value = JSON.stringify({ ts: Date.now() });
+        const t0 = Date.now();
+        return fetchT(fbPath(key), { method: 'PUT', body: value, cache: 'no-store' }, 7000)
+          .then((r) => r.ok)
+          .then((ok) => fetchT(fbPath(key) + '?r=' + Date.now(), { cache: 'no-store' }, 7000)
+            .then((r) => r.text())
+            .then((txt) => {
+              let back = false;
+              try { back = JSON.parse(txt).ts === JSON.parse(value).ts; } catch (e2) { back = false; }
+              return { ok: ok && back, totalMs: Date.now() - t0, wrote: ok, read: back };
+            }))
+          .catch((e) => ({ ok: false, error: friendlyNetError(e) }));
+      })();
+
+      return Promise.all([tdb, fb]).then(([a, b2]) => ({
+        ok: a.ok || !!(b2 && b2.ok),
+        textdb: a,
+        relay2: b2,
+      }));
+    };
+
+    function friendlyNetError(e) {
+      const msg = String(e && e.message ? e.message : e);
+      return /abort/i.test(msg) ? 'нет ответа за 7 секунд (сервис недоступен или заблокирован)' : msg;
+    }
 
     function stats() {
       return {
@@ -655,6 +773,10 @@
         brokers: conns.filter((c) => c.connected).length,
         brokerList: conns.map((c) => c.broker.label + (c.connected ? ' ✓' : ' ✗')).join(', '),
         mailFails: mbFails,
+        relay2: FB_URL ? (FB_URL.split('//')[1] || FB_URL).split('/')[0] : '',
+        relay2Writes: fbWrites,
+        relay2Fails: fbFails,
+        relay2Reads: fbReads,
         queueWrites: mbqWrites,
         queueReads: mbqReads,
         room: roomId,
