@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.9">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.8.0">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,9 +532,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.9" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.8.0" title="">·</span></footer>
 
-<script src="config.js?v2.7.9"></script>
+<script src="config.js?v2.8.0"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -1051,7 +1051,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.7.9';
+  window.__netBuild = 'v2.8.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1706,6 +1706,8 @@ safe-buffer/index.js:
     let pc = null, dc = null, p2pReady = false;
     let lastP2PAt = 0;
     let lastStateReq = 0;
+    let stateSends = 0;
+    let oppSends = -1;
     let p2pRetry = null;
     let p2pAttempts = 0;
 
@@ -1908,6 +1910,8 @@ safe-buffer/index.js:
         signal: mbSlot ? 'textdb+mqtt' : 'mqtt',
         recoveries,
         oppVer,
+        stateSends,
+        oppSends,
       };
     }
     net.getStats = stats;
@@ -2106,7 +2110,7 @@ safe-buffer/index.js:
         silenceWarned = false;
         fire('connect', {});
       } else if (m.t === 'hb') {
-        /* просто признак жизни */
+        if (typeof m.st === 'number') oppSends = m.st;
       } else if (m.t === 'stateReq') {
         // соперник нас не видит — отдаём свежее состояние немедленно
         if (lastStateEnv) { publish(lastStateEnv, roomTopic(roomId), 0); mbRelayState(lastStateEnv, true); }
@@ -2204,7 +2208,7 @@ safe-buffer/index.js:
       matchStartedAt = Date.now() + 1600; // матч начинается после обратного отсчёта
 
       clearInterval(hbTimer);
-      hbTimer = setInterval(() => { if (inMatch && !ended && !p2pReady) publishCtrl({ t: 'hb' }); }, HB_MS);
+      hbTimer = setInterval(() => { if (inMatch && !ended && !p2pReady) publishCtrl({ t: 'hb', st: stateSends }); }, HB_MS);
       clearInterval(silenceTimer);
       silenceTimer = setInterval(checkSilence, 2000);
       clearInterval(stallTimer);
@@ -2385,6 +2389,7 @@ safe-buffer/index.js:
           const now = Date.now();
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
+          stateSends++;
           const env = envelope({ t: 'state', board: data.board, piece: data.piece, next: data.next, score: data.score, lines: data.lines, level: data.level, burn: data.burn, trt: data.trt, dead: data.dead });
           lastStateEnv = env;
           checkStall();
@@ -2435,11 +2440,25 @@ safe-buffer/index.js:
 
 </script>
 <script>
+// Ловим ошибки страницы: без этого сбой на телефоне выглядит просто как
+// «соперник ничего не присылает» и причину не видно.
+window.__tdErrors = window.__tdErrors || [];
+window.addEventListener('error', (e) => {
+  try {
+    const t = (e && e.message ? e.message : 'error') + (e && e.filename ? ' @' + String(e.filename).split('/').pop() + ':' + e.lineno : '');
+    window.__tdErrors.push(String(t).slice(0, 90));
+    if (window.__tdErrors.length > 5) window.__tdErrors.shift();
+  } catch (err) {}
+});
+window.addEventListener('unhandledrejection', (e) => {
+  try { window.__tdErrors.push('promise: ' + String((e.reason && e.reason.message) || e.reason).slice(0, 70)); } catch (err) {}
+});
+
 /* ================= Tetris Duel 1v1 — client ================= */
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.7.9';
+  window.__appBuild = 'v2.8.0';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -4164,7 +4183,9 @@ safe-buffer/index.js:
         if (st.brokerList) lines.push('брокеры: ' + st.brokerList);
         if (st.signal) lines.push('знакомство: ' + st.signal);
         if (typeof st.recoveries === 'number') lines.push('переподключений: ' + st.recoveries);
-        lines.push('сборка соперника: ' + (st.oppVer ? 'v' + st.oppVer : 'неизвестна — у него старая версия'));
+        lines.push('сборка соперника: ' + (st.oppVer ? 'v' + String(st.oppVer).replace(/^v+/, '') : 'неизвестна'));
+        lines.push('состояний от меня: ' + (st.stateSends || 0) + ' · от соперника: ' + (st.oppSends >= 0 ? st.oppSends : 'молчит'));
+        if (window.__tdErrors && window.__tdErrors.length) lines.push('ошибки страницы: ' + window.__tdErrors.length + ' · ' + window.__tdErrors[window.__tdErrors.length - 1]);
         lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
         if (typeof st.oppAge === 'number') {
           lines.push('от соперника: ' + (st.oppAge < 0 ? 'ничего не приходило' : st.oppAge + ' мс назад'));
