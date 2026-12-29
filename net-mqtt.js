@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.3.5';
+  window.__netBuild = 'v2.3.6';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -220,6 +220,9 @@
     let p2pSuspect = false;   // прямой канал открыт, но данные через него не идут
     let matchStartedAt = 0;   // когда начался матч (для «каникул» сторожевого таймера)
     let mbWrites = 0;         // сколько раз успешно записали свою ячейку
+    let mbFails = 0;          // сколько раз запись не удалась (сеть/блокировка)
+    let mbqWrites = 0;        // записи в очередь поиска
+    let mbqReads = 0;         // чтения из очереди поиска
     let mbReads = 0;          // сколько раз прочитали что-то новое из ячейки соперника
 
     function mbKey(room, slot) {
@@ -271,9 +274,18 @@
     // Если соперник молчит, а P2P «открыт» — считаем прямой канал нерабочим до конца
     // матча и гоним данные и через брокеры, и через резерв. Иначе получается качание:
     // одно сообщение доходит, и канал снова замолкает.
+    let lastStateEnv = null;
+
     function checkStall() {
       if (!inMatch || ended) return;
       if (dataStalled()) p2pSuspect = true;
+      // страховка: даже если цепочка отправки состояния почему-то не сработала,
+      // соперник всё равно получит свежие данные через резервный канал
+      if (p2pSuspect && lastStateEnv && mbSlot && !p2pReady) {
+        const now = Date.now();
+        const fresh = lastStateEnv.ts && now - lastStateEnv.ts < 1500;
+        if (fresh) mbRelayState(lastStateEnv, true);
+      }
     }
 
     function mbPollDelay() {
@@ -323,7 +335,8 @@
         mbWriting = false;
         return;
       }
-      req.then((r) => { if (r.ok) { net.stats.sent++; mbWrites++; } })
+      req.then((r) => { if (r.ok) { net.stats.sent++; mbWrites++; } else { mbFails++; } })
+        .catch(() => { mbFails++; })
         .catch(() => {})
         .then(() => {
           mbWriting = false;
@@ -334,7 +347,7 @@
     // Когда прямой канал не поднялся (а брокеры у игроков могут быть разные),
     // дублируем состояние своей игры в резервный канал — реже, чем по P2P.
     function mbRelayState(env, force) {
-      if (mbClosed || !mbSlot || !inMatch || ended) return;
+      if (mbClosed || !mbSlot || ended) return;
       if (p2pReady && !force && !p2pSuspect) return;
       const now = Date.now();
       if (now - mbLastStateSentAt < TDB_STATE_MS) return;
@@ -420,6 +433,7 @@
 
     function mbqPost(windows) {
       if (mbqClosed || !mbqOut.length) return;
+      mbqWrites++;
       const body = JSON.stringify(mbqOut);
       const now = mbqBucket();
       const list = windows === 2 ? [now, now - 1] : [now];
@@ -447,6 +461,7 @@
       });
       Promise.all(reads).then((texts) => {
         if (mbqClosed) return;
+        mbqReads++;
         texts.forEach((txt) => {
           if (!txt) return;
           let arr;
@@ -603,12 +618,45 @@
     }
 
     net.stats = { sent: 0, recv: 0, lastRecvAt: 0 };
+    // Самопроверка резервного канала: записываем пробное значение и сразу читаем его
+    // обратно. По ней сразу видно, доступен ли textdb.online из сети игрока.
+    net.selfTest = function selfTest() {
+      const key = (TDB_NS + 'probe' + rid(10)).slice(0, 60);
+      const value = JSON.stringify({ ts: Date.now() });
+      const t0 = Date.now();
+      const post = fetch(TDB_HTTP + '/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body: 'key=' + encodeURIComponent(key) + '&value=' + encodeURIComponent(value),
+        cache: 'no-store',
+      }).then((r) => r.text()).then((txt) => {
+        let ok = false;
+        try { ok = JSON.parse(txt).status === 1; } catch (e) { ok = false; }
+        return ok;
+      });
+      return post.then((ok) => {
+        const wMs = Date.now() - t0;
+        return fetch(TDB_HTTP + '/' + encodeURIComponent(key) + '?r=' + Date.now(), { cache: 'no-store' })
+          .then((r) => (r.ok ? r.text() : 'HTTP ' + r.status))
+          .then((txt) => {
+            const rMs = Date.now() - t0;
+            let back = false;
+            try { back = JSON.parse(txt).ts === JSON.parse(value).ts; } catch (e) { back = false; }
+            return { ok: ok && back, wrote: ok, read: back, writeMs: wMs, totalMs: rMs, body: String(txt).slice(0, 60) };
+          });
+      }).catch((e) => ({ ok: false, error: String(e && e.message ? e.message : e) }));
+    };
+
     function stats() {
       return {
         sent: net.stats.sent,
         recv: net.stats.recv,
         lastRecvAge: net.stats.lastRecvAt ? Date.now() - net.stats.lastRecvAt : -1,
         brokers: conns.filter((c) => c.connected).length,
+        brokerList: conns.map((c) => c.broker.label + (c.connected ? ' ✓' : ' ✗')).join(', '),
+        mailFails: mbFails,
+        queueWrites: mbqWrites,
+        queueReads: mbqReads,
         room: roomId,
         link: (lastOppStateAt && Date.now() - lastOppStateAt < 4000) ? (lastStateVia || 'mqtt') : 'none',
         p2pOpen: p2pReady,
@@ -845,6 +893,7 @@
       lastOppStateAt = 0;
       lastStateVia = '';
       p2pSuspect = false;
+      lastStateEnv = null;
       matchStartedAt = Date.now() + 1600; // матч начинается после обратного отсчёта
 
       clearInterval(hbTimer);
@@ -962,13 +1011,14 @@
           joinCodeRoom(data.code, data.name);
           break;
         case 'gameState': {
-          if (!inMatch || ended) return;
+          if (ended) return;
           scores.mine = typeof data.score === 'number' ? data.score : scores.mine;
           lines.mine = typeof data.lines === 'number' ? data.lines : lines.mine;
           const now = Date.now();
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
           const env = envelope({ t: 'state', board: data.board, piece: data.piece, score: data.score, lines: data.lines, level: data.level });
+          lastStateEnv = env;
           checkStall();
           if (p2pReady && dc && dc.readyState === 'open') {
             try { dc.send(JSON.stringify(env)); } catch (e) { publish(env, roomTopic(roomId), 0); }

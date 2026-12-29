@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.3.5';
+  window.__appBuild = 'v2.3.6';
 
   const COLS = 10, ROWS = 20;
   const MATCH_DURATION_DEFAULT = 3 * 60 * 1000;
@@ -1520,13 +1520,18 @@
           : st.link === 'mqtt' ? 'через брокер'
           : 'НЕТ ДАННЫХ';
         lines.push('каналов до брокеров: ' + st.brokers + ' · данные: ' + dataVia);
+        if (st.brokerList) lines.push('брокеры: ' + st.brokerList);
         if (st.signal) lines.push('знакомство: ' + st.signal);
         lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
         if (typeof st.oppAge === 'number') {
           lines.push('от соперника: ' + (st.oppAge < 0 ? 'ничего не приходило' : st.oppAge + ' мс назад'));
         }
         if (typeof st.mailWrites === 'number') {
-          lines.push('резерв: записано ' + st.mailWrites + ' · прочитано ' + st.mailReads);
+          lines.push('резерв: записано ' + st.mailWrites + ' · прочитано ' + st.mailReads +
+            (st.mailFails ? ' · ошибок ' + st.mailFails : ''));
+        }
+        if (typeof st.queueWrites === 'number' && (st.queueWrites || st.queueReads)) {
+          lines.push('поиск через резерв: писал ' + st.queueWrites + ' · читал ' + st.queueReads);
         }
         if (typeof st.p2pOpen === 'boolean') {
           lines.push('прямой канал: ' + (st.p2pOpen ? (st.p2pSuspect ? 'открыт, но данные не идут' : 'работает') : 'не установлен'));
@@ -1536,12 +1541,27 @@
       if (state.mode === 'online') {
         lines.push('мои очки: ' + (g ? g.score : 0) + ' · соперник: ' + (state.oppScore || 0));
       }
+      if (state.selfTest) lines.push('самопроверка резерва: ' + state.selfTest);
       panel.textContent = lines.join('\n');
+    }
+    let selfTestAt = 0;
+    function runSelfTest() {
+      if (!socket.selfTest) { state.selfTest = 'недоступна (нет сетевого модуля)'; return; }
+      if (Date.now() - selfTestAt < 5000) return;
+      selfTestAt = Date.now();
+      state.selfTest = 'проверяю…';
+      socket.selfTest().then((r) => {
+        state.selfTest = r.ok
+          ? 'OK (запись ' + r.writeMs + ' мс, всего ' + r.totalMs + ' мс)'
+          : 'НЕ РАБОТАЕТ: ' + (r.error ? r.error : 'запись ' + (r.wrote ? 'ок' : 'нет') +
+            ', чтение ' + (r.read ? 'ок' : 'нет') + ', ответ: ' + r.body);
+        render();
+      }).catch((e) => { state.selfTest = 'ошибка: ' + e; render(); });
     }
     ver.addEventListener('click', () => {
       panel.hidden = !panel.hidden;
       if (panel.hidden) { clearInterval(timer); timer = null; }
-      else { render(); timer = setInterval(render, 500); }
+      else { render(); runSelfTest(); timer = setInterval(render, 500); }
     });
   })();
 
