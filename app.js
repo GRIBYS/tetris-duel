@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.5.1';
+  window.__appBuild = 'v2.5.2';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -669,7 +669,7 @@
     const w = window.innerWidth;
     const h = window.innerHeight;
     const narrow = w < 720;
-    const statsW = narrow ? 64 : 140;      // колонка SCORE / NEXT / LINE
+    const statsW = narrow ? 62 : 192;      // колонка SCORE / NEXT / LINE
     const vsW = narrow ? 12 : 42;
     const availW = Math.min(w - 12, 1080);
     let cell = Math.floor((availW - 2 * statsW - vsW - 14) / (2 * COLS));
