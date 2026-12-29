@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.6.0';
+  window.__netBuild = 'v2.6.1';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1043,7 +1043,7 @@
         scores.opp = typeof m.score === 'number' ? m.score : scores.opp;
         lines.opp = typeof m.lines === 'number' ? m.lines : lines.opp;
         if (m.dead) { oppDead = true; maybeFinishBothDead(); }
-        fire('opponentState', { from: m.id, board: m.board, piece: m.piece, next: m.next, score: m.score, lines: m.lines, level: m.level, burn: m.burn, dead: m.dead });
+        fire('opponentState', { from: m.id, board: m.board, piece: m.piece, next: m.next, score: m.score, lines: m.lines, level: m.level, burn: m.burn, trt: m.trt, dead: m.dead });
       } else if (m.t === 'away') {
         oppAway = true;
         fire('warn', { text: 'Соперник отошёл (вкладка неактивна). Матч продолжается.' });
@@ -1265,7 +1265,7 @@
           const now = Date.now();
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
-          const env = envelope({ t: 'state', board: data.board, piece: data.piece, next: data.next, score: data.score, lines: data.lines, level: data.level, burn: data.burn, dead: data.dead });
+          const env = envelope({ t: 'state', board: data.board, piece: data.piece, next: data.next, score: data.score, lines: data.lines, level: data.level, burn: data.burn, trt: data.trt, dead: data.dead });
           lastStateEnv = env;
           checkStall();
           if (p2pReady && dc && dc.readyState === 'open') {

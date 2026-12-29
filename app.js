@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.6.0';
+  window.__appBuild = 'v2.6.1';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -118,6 +118,7 @@
       this.lines = 0;
       this.level = 0;
       this.burn = 0;        // «сожжено» линий с последнего тетриса (BRN)
+      this.tetrisLines = 0; // линии, закрытые тетрисами — для процента TRT
       this.lastGain = 0;
       this.combo = -1;
       this.bag = [];
@@ -153,6 +154,7 @@
       this.lines = 0;
       this.level = 0;
       this.burn = 0;        // «сожжено» линий с последнего тетриса (BRN)
+      this.tetrisLines = 0; // линии, закрытые тетрисами — для процента TRT
       this.lastGain = 0;
       this.combo = -1;
       this.bag = [];
@@ -329,6 +331,7 @@
         this.lines += cleared;
         // BRN: линии, сожжённые одиночками/двойками/тройками с последнего тетриса
         this.burn = cleared === 4 ? 0 : this.burn + cleared;
+        if (cleared === 4) this.tetrisLines += 4;
         // каждые 10 линий — новый уровень и более быстрое падение
         this.level = Math.min(MAX_LEVEL, Math.floor(this.lines / LEVEL_LINES));
         this.onLineClear(cleared, this.combo);
@@ -346,6 +349,12 @@
       this.pieceMatrix = null;
       Sound.over();
       this.onTopOut();
+    }
+
+    // процент линий, закрытых тетрисами (Tetris Rate)
+    trt() {
+      if (!this.lines) return 0;
+      return Math.round((this.tetrisLines / this.lines) * 100);
     }
 
     gravityInterval() {
@@ -577,6 +586,8 @@
     youDelta: $('youDelta'), oppDelta: $('oppDelta'),
     myLines: $('myLines'), myLevel: $('myLevel'), myBurn: $('myBurn'),
     oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppBurn: $('oppBurn'),
+    myTrt: $('myTrt'), oppTrt: $('oppTrt'),
+    youPanel: document.querySelector('.panel-you'), oppPanel: document.querySelector('.panel-opp'),
     leaveBtn: $('leaveBtn'), matchStatus: $('matchStatus'),
     // result
     resultTitle: $('resultTitle'), resultReason: $('resultReason'),
@@ -605,6 +616,7 @@
     oppLines: 0,
     oppLevel: 0,
     oppBurn: 0,
+    oppTrt: 0,
     oppNext: null,
     oppName: 'Соперник',
     myName: 'Вы',
@@ -840,6 +852,7 @@
       state.oppLines = og.lines;
       state.oppLevel = og.level;
       state.oppBurn = og.burn;
+      state.oppTrt = og.trt();
       state.oppNext = og.queue[0] || null;
     } else if (state.oppBoard) {
       drawBoard(oppCtx, state.oppBoard, state.oppBlock, oppPiecePos(ts));
@@ -865,10 +878,20 @@
   }
 
   // цифры как на табло: с ведущими нулями (028800)
-  function setNum(el, v, digits) {
+  function setNum(el, v, digits, suffix) {
     if (!el) return;
-    const txt = String(Math.max(0, v | 0)).padStart(digits, '0');
+    let txt = String(Math.max(0, v | 0));
+    if (digits) txt = txt.padStart(digits, '0');
+    txt += suffix || '';
     if (el.textContent !== txt) el.textContent = txt;
+  }
+
+  // Кто впереди — тот зелёный, кто отстаёт — красный.
+  function setScoreState(panel, diff) {
+    if (!panel) return;
+    panel.classList.toggle('lead', diff > 0);
+    panel.classList.toggle('behind', diff < 0);
+    panel.classList.toggle('tie', diff === 0);
   }
 
   // Под счётом — разница с соперником, как на трансляции: у лидера «+», у отстающего «-».
@@ -894,6 +917,10 @@
     const oppScoreNow = state.oppScore || 0;
     setDiff(els.youDelta, myScore - oppScoreNow);
     setDiff(els.oppDelta, oppScoreNow - myScore);
+    setScoreState(els.youPanel, myScore - oppScoreNow);
+    setScoreState(els.oppPanel, oppScoreNow - myScore);
+    if (els.myTrt) setNum(els.myTrt, g.trt(), 0, '%');
+    if (els.oppTrt) setNum(els.oppTrt, state.oppTrt || 0, 0, '%');
     drawMini(nextCtx, g.queue[0], state.miniSize);
     drawMini(oppNextCtx, state.oppNext, state.miniSize);
   }
@@ -931,6 +958,7 @@
     state.oppLines = 0;
     state.oppLevel = 0;
     state.oppBurn = 0;
+    state.oppTrt = 0;
     state.oppNext = null;
     state.oppBoard = emptyBoard();
     state.oppPiece = null;
@@ -1012,6 +1040,7 @@
       lines: g.lines,
       level: g.level,
       burn: g.burn,
+      trt: g.trt(),
       dead: g.dead,
     });
   }
@@ -1292,6 +1321,7 @@
     state.oppLines = data.lines || 0;
     state.oppLevel = data.level || 0;
     state.oppBurn = data.burn || 0;
+    if (typeof data.trt === 'number') state.oppTrt = data.trt;
     if (data.next) state.oppNext = data.next;
     if (data.dead) state.oppDead = true;
   });

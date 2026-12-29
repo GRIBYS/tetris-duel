@@ -4,9 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>TETRIS DUEL — дуэль 1 на 1</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.6.0">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.6.1">
 <meta name="description" content="Классическая дуэль в тетрис 1 на 1: два стакана, очки за сожжённые линии, матч до последнего стакана.">
-<link rel="stylesheet" href="style.css?v2.6.0">
+<link rel="stylesheet" href="style.css?v2.6.1">
 </head>
 <body>
 
@@ -120,7 +120,8 @@
           <canvas id="mainCanvas" width="300" height="600"></canvas>
           <div class="board-bottom">
             <div class="box tiny"><span class="lbl">LV</span><span class="val val-t" id="myLevel">00</span></div>
-            <div class="box tiny"><span class="lbl">BRN</span><span class="val val-t" id="myBurn">000</span></div>
+            <div class="box tiny brn-box"><span class="lbl">BRN</span><span class="val val-t" id="myBurn">000</span></div>
+            <div class="box tiny trt-box"><span class="lbl">TRT</span><span class="val val-t" id="myTrt">0%</span></div>
           </div>
         </div>
       </div>
@@ -133,7 +134,8 @@
           <canvas id="oppCanvas" width="150" height="300"></canvas>
           <div class="board-bottom">
             <div class="box tiny"><span class="lbl">LV</span><span class="val val-t" id="oppLevel">00</span></div>
-            <div class="box tiny"><span class="lbl">BRN</span><span class="val val-t" id="oppBurn">000</span></div>
+            <div class="box tiny brn-box"><span class="lbl">BRN</span><span class="val val-t" id="oppBurn">000</span></div>
+            <div class="box tiny trt-box"><span class="lbl">TRT</span><span class="val val-t" id="oppTrt">0%</span></div>
           </div>
         </div>
         <div class="pstats">
@@ -155,15 +157,11 @@
       </div>
     </div>
     <div class="touch-controls" id="touchControls">
-      <div class="tc-row">
-        <button data-act="left">ЛЕВО</button>
-        <button data-act="rotate">ПОВОРОТ</button>
-        <button data-act="right">ПРАВО</button>
-      </div>
-      <div class="tc-row">
-        <button data-act="down">ВНИЗ</button>
-        <button data-act="drop">СБРОС</button>
-      </div>
+      <button class="tc tc-up" data-act="rotate" aria-label="Поворот"></button>
+      <button class="tc tc-left" data-act="left" aria-label="Влево"></button>
+      <button class="tc tc-drop" data-act="drop">СБРОС</button>
+      <button class="tc tc-right" data-act="right" aria-label="Вправо"></button>
+      <button class="tc tc-down" data-act="down" aria-label="Вниз"></button>
     </div>
     <div id="matchStatus" class="match-status"></div>
   </section>
@@ -206,12 +204,12 @@
 
 </main>
 
-<footer class="footer">TETRIS DUEL &nbsp;·&nbsp; <span id="appVersion" class="ver-click" title="Диагностика">сборка v2.6.0</span></footer>
+<footer class="footer">TETRIS DUEL &nbsp;·&nbsp; <span id="appVersion" class="ver-click" title="Диагностика">сборка v2.6.1</span></footer>
 
-<script src="auth.js?v2.6.0"></script>
-<script src="vendor/mqtt.min.js?v2.6.0"></script>
-<script src="net-mqtt.js?v2.6.0"></script>
-<script src="auth.js?v2.6.0"></script>
-<script src="app.js?v2.6.0"></script>
+<script src="auth.js?v2.6.1"></script>
+<script src="vendor/mqtt.min.js?v2.6.1"></script>
+<script src="net-mqtt.js?v2.6.1"></script>
+<script src="auth.js?v2.6.1"></script>
+<script src="app.js?v2.6.1"></script>
 </body>
 </html>
