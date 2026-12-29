@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.0">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.7.2">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -533,9 +533,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.0" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.7.2" title="">·</span></footer>
 
-<script src="config.js?v2.7.0"></script>
+<script src="config.js?v2.7.2"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -802,6 +802,15 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
     return session;
   }
 
+  // старый рекорд из прежней таблицы: после переезда на защищённые аккаунты
+  // он лежит в /tduel25/board/<логин>, оттуда и подтягиваем
+  async function legacyBest(login) {
+    try {
+      const row = await fbGet(NS + '/board/' + dbKey(login));
+      return row && typeof row.best === 'number' ? Math.max(0, row.best | 0) : 0;
+    } catch (e) { return 0; }
+  }
+
   async function loginSecure(login, pass) {
     let d;
     try {
@@ -815,14 +824,22 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
     }
     const uid = d.localId;
     const rec = await fbGet(NS2 + '/users/' + uid, d.idToken).catch(() => null);
+    const prevBest = (rec && rec.best) | 0;
+    const old = await legacyBest(login);
+    const best = Math.max(prevBest, old);
     memPass = pass;
     saveSession({
       login: (rec && rec.login) || login,
       uid,
       key: dbKey(login),
-      best: (rec && rec.best) | 0,
+      best,
       token: d.idToken,
     });
+    // рекорд был набран до переезда — записываем его в защищённую запись
+    if (best > prevBest) {
+      await secureWrite(NS2 + '/board/' + uid, { name: session.login, best, at: Date.now() });
+      await secureWrite(NS2 + '/users/' + uid + '/best', best);
+    }
     return session;
   }
 
@@ -867,7 +884,23 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
   /* -------- публичный интерфейс -------- */
   const Auth = {
-    init() { loadSession(); notify(); return session; },
+    init() {
+      loadSession();
+      notify();
+      // после переезда на защищённые аккаунты старый рекорд мог остаться
+      // в прежней таблице — подтягиваем его при любом открытии страницы
+      if (session && secure()) {
+        (async () => {
+          const viaOld = await legacyBest(session.login);
+          if (viaOld > (session.best || 0)) {
+            saveSession(Object.assign({}, session, { best: viaOld }));
+            await secureWrite(NS2 + '/board/' + session.uid, { name: session.login, best: viaOld, at: Date.now() });
+            await secureWrite(NS2 + '/users/' + session.uid + '/best', viaOld);
+          }
+        })().catch(() => {});
+      }
+      return session;
+    },
 
     user() { return session; },
 
@@ -1019,7 +1052,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.7.0';
+  window.__netBuild = 'v2.7.2';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -2317,7 +2350,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.7.0';
+  window.__appBuild = 'v2.7.2';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
