@@ -1435,10 +1435,19 @@
         'режим: ' + (state.mode || '—') + (state.running ? ' (идёт матч)' : ''),
       ];
       if (st) {
-        const dataVia = st.link === 'p2p' ? 'P2P напрямую' : st.link === 'mail' ? 'через резервный канал' : 'через брокер';
+        const dataVia = st.link === 'p2p' ? 'P2P напрямую'
+          : st.link === 'mail' ? 'через резервный канал'
+          : st.link === 'mqtt' ? 'через брокер'
+          : 'НЕТ ДАННЫХ';
         lines.push('каналов до брокеров: ' + st.brokers + ' · данные: ' + dataVia);
         if (st.signal) lines.push('знакомство: ' + st.signal);
         lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
+        if (typeof st.oppAge === 'number') {
+          lines.push('от соперника: ' + (st.oppAge < 0 ? 'ничего не приходило' : st.oppAge + ' мс назад'));
+        }
+        if (typeof st.mailWrites === 'number') {
+          lines.push('резерв: записано ' + st.mailWrites + ' · прочитано ' + st.mailReads);
+        }
         lines.push('последнее сообщение: ' + (st.lastRecvAge < 0 ? '—' : st.lastRecvAge + ' мс назад'));
       }
       if (state.mode === 'online') {

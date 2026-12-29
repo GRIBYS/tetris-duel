@@ -209,10 +209,16 @@
     let mbWriting = false;
     let mbDirty = false;
     let mbClosed = true;
-    let mbWrites = 0;
     let mbSince = 0; // сообщения, опубликованные раньше этого момента, — из прошлой игры
     let mbLastStateSentAt = 0;
     let mbLastPeerStateAt = 0;
+    let lastOppStateAt = 0;   // когда последний раз пришло состояние соперника (любой канал)
+    let lastStateVia = '';    // каким каналом пришло последнее состояние: p2p / mail / mqtt
+    let stallTimer = null;
+    let p2pSuspect = false;   // прямой канал открыт, но данные через него не идут
+    let matchStartedAt = 0;   // когда начался матч (для «каникул» сторожевого таймера)
+    let mbWrites = 0;         // сколько раз успешно записали свою ячейку
+    let mbReads = 0;          // сколько раз прочитали что-то новое из ячейки соперника
 
     function mbKey(room, slot) {
       const clean = String(room || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
@@ -228,10 +234,12 @@
       mbOut = [];
       mbOutSeq = Date.now();
       mbPeerSeq = 0;
-      mbWrites = 0;
       mbSince = Date.now() - 20000;
       mbLastStateSentAt = 0;
       mbLastPeerStateAt = 0;
+      lastOppStateAt = 0;
+      mbWrites = 0;
+      mbReads = 0;
       mbClosed = false;
       mbPoll();
       mbSchedule();
@@ -248,7 +256,26 @@
       mbPeerSeq = 0;
     }
 
+    // Данные считаем «идущими», только если состояние соперника реально приходило
+    // недавно. Флагу p2pReady доверять нельзя: канал может быть «открыт», но не
+    // пропускать данные (жёсткий NAT, разные брокеры и т.п.).
+    function dataStalled() {
+      if (!inMatch || ended) return false;
+      // первые секунды после старта не паникуем: канал только устанавливается
+      if (!lastOppStateAt) return Date.now() - matchStartedAt > 6000;
+      return Date.now() - lastOppStateAt > 2500;
+    }
+
+    // Если соперник молчит, а P2P «открыт» — считаем прямой канал нерабочим до конца
+    // матча и гоним данные и через брокеры, и через резерв. Иначе получается качание:
+    // одно сообщение доходит, и канал снова замолкает.
+    function checkStall() {
+      if (!inMatch || ended) return;
+      if (dataStalled()) p2pSuspect = true;
+    }
+
     function mbPollDelay() {
+      if (dataStalled() || p2pSuspect) return 1000;
       if (p2pReady) return TDB_POLL_IDLE_MS;
       if (inMatch && !ended) return TDB_POLL_LIVE_MS;
       return TDB_POLL_MS;
@@ -302,8 +329,9 @@
 
     // Когда прямой канал не поднялся (а брокеры у игроков могут быть разные),
     // дублируем состояние своей игры в резервный канал — реже, чем по P2P.
-    function mbRelayState(env) {
-      if (mbClosed || !mbSlot || p2pReady || !inMatch || ended) return;
+    function mbRelayState(env, force) {
+      if (mbClosed || !mbSlot || !inMatch || ended) return;
+      if (p2pReady && !force && !p2pSuspect) return;
       const now = Date.now();
       if (now - mbLastStateSentAt < TDB_STATE_MS) return;
       mbLastStateSentAt = now;
@@ -336,7 +364,8 @@
               if (seenMid.has(m.mid)) return;
               seenMid.add(m.mid);
             }
-            if (m.t === 'state') mbLastPeerStateAt = Date.now();
+            if (m.t === 'state') { mbLastPeerStateAt = Date.now(); lastStateVia = 'mail'; }
+            mbReads++;
             net.stats.recv++;
             net.stats.lastRecvAt = Date.now();
             onRoomMessage(m);
@@ -501,6 +530,7 @@
           seenMid.add(m.mid);
           if (seenMid.size > 600) seenMid.clear();
         }
+        if (m && m.t === 'state') lastStateVia = 'p2p';
         net.stats.recv++;
         net.stats.lastRecvAt = Date.now();
         onRoomMessage(m);
@@ -576,7 +606,13 @@
         lastRecvAge: net.stats.lastRecvAt ? Date.now() - net.stats.lastRecvAt : -1,
         brokers: conns.filter((c) => c.connected).length,
         room: roomId,
-        link: p2pReady ? 'p2p' : (mbLastPeerStateAt && Date.now() - mbLastPeerStateAt < 8000 ? 'mail' : 'mqtt'),
+        link: (lastOppStateAt && Date.now() - lastOppStateAt < 4000) ? (lastStateVia || 'mqtt') : 'none',
+        p2pOpen: p2pReady,
+        p2pSuspect: p2pSuspect,
+        oppAge: lastOppStateAt ? Date.now() - lastOppStateAt : -1,
+        mailWrites: mbWrites,
+        mailReads: mbReads,
+        mailAge: mbLastPeerStateAt ? Date.now() - mbLastPeerStateAt : -1,
         signal: mbSlot ? 'textdb+mqtt' : 'mqtt',
       };
     }
@@ -750,6 +786,7 @@
         applyStart(m.at, m.duration || 180000);
       } else if (m.t === 'state') {
         if (!inMatch || ended) return;
+        lastOppStateAt = Date.now();
         scores.opp = typeof m.score === 'number' ? m.score : scores.opp;
         lines.opp = typeof m.lines === 'number' ? m.lines : lines.opp;
         fire('opponentState', { from: m.id, board: m.board, piece: m.piece, score: m.score, lines: m.lines, level: m.level });
@@ -801,11 +838,17 @@
       lines = { mine: 0, opp: 0 };
       matchEnd = at + duration;
       lastSeen = Date.now();
+      lastOppStateAt = 0;
+      lastStateVia = '';
+      p2pSuspect = false;
+      matchStartedAt = Date.now() + 1600; // матч начинается после обратного отсчёта
 
       clearInterval(hbTimer);
       hbTimer = setInterval(() => { if (inMatch && !ended && !p2pReady) publishCtrl({ t: 'hb' }); }, HB_MS);
       clearInterval(silenceTimer);
       silenceTimer = setInterval(checkSilence, 2000);
+      clearInterval(stallTimer);
+      stallTimer = setInterval(checkStall, 1500);
 
       fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration });
       // поднимаем прямой канал: хост делает offer (второй игрок ждёт)
@@ -881,7 +924,7 @@
     }
 
     function resetRoom() {
-      clearInterval(hbTimer); clearInterval(silenceTimer); clearInterval(timeEndTimer);
+      clearInterval(hbTimer); clearInterval(silenceTimer); clearInterval(timeEndTimer); clearInterval(stallTimer);
       closeP2P();
       mbStop();
       mbqStop();
@@ -922,9 +965,11 @@
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
           const env = envelope({ t: 'state', board: data.board, piece: data.piece, score: data.score, lines: data.lines, level: data.level });
+          checkStall();
           if (p2pReady && dc && dc.readyState === 'open') {
             try { dc.send(JSON.stringify(env)); } catch (e) { publish(env, roomTopic(roomId), 0); }
-          } else {
+          }
+          if (!p2pReady || p2pSuspect) {
             publish(env, roomTopic(roomId), 0);
             mbRelayState(env);
           }
