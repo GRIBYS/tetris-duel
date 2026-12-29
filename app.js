@@ -2,6 +2,8 @@
 (() => {
   'use strict';
 
+  window.__appBuild = 'v2.3.5';
+
   const COLS = 10, ROWS = 20;
   const MATCH_DURATION_DEFAULT = 3 * 60 * 1000;
 
@@ -787,6 +789,18 @@
   /* ---------------- Игровой цикл ---------------- */
   function loop(ts) {
     if (!state.running) return;
+    try {
+      loopBody(ts);
+    } catch (err) {
+      if (!state.loopError) {
+        state.loopError = true;
+        console.error('[tetris-duel] ошибка отрисовки:', err);
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+
+  function loopBody(ts) {
     if (!state.lastTs) state.lastTs = ts;
     let dt = Math.min(80, ts - state.lastTs);
     state.lastTs = ts;
@@ -823,8 +837,6 @@
         if (state.mode === 'bot') finishLocal('time');
       }
     }
-
-    requestAnimationFrame(loop);
   }
 
   function updateHUD() {
@@ -1073,9 +1085,32 @@
     return dead;
   })();
 
+  // Самопроверка сборки: на GitHub Pages легко получить «смесь» файлов разных версий
+  // (обновили index.html, а net-mqtt.js остался старым или вообще не залился).
+  // Без такой проверки это выглядит как «ошибка подключения» и пустые стаканы.
+  function checkBuild() {
+    const mine = String(window.__appBuild || '');
+    const netVer = String(window.__netBuild || '');
+    const known = mine && mine.indexOf('@@') !== 0;
+    let problem = '';
+    if (typeof window.createMqttNet !== 'function') {
+      problem = 'Не загрузился файл net-mqtt.js — сайт обновлён не полностью. Нажмите Ctrl+F5.';
+    } else if (!netVer || netVer.indexOf('@@') === 0) {
+      problem = 'Файл net-mqtt.js старой версии (без метки сборки). Нажмите Ctrl+F5.';
+    } else if (known && netVer !== mine) {
+      problem = 'Файлы сайта разных версий: app.js ' + mine + ', net-mqtt.js ' + netVer +
+        '. Нажмите Ctrl+F5, чтобы обновились все.';
+    }
+    if (!problem) return;
+    console.error('[tetris-duel] ' + problem);
+    try { setBanner(problem, false, 20000); } catch (e) {}
+    state.buildProblem = problem;
+  }
+  checkBuild();
+
   socket.on('connect', () => {
     state.myId = socket.id;
-    setBanner('');
+    setBanner(state.buildProblem || '');
     if (state.pendingSearch) {
       state.pendingSearch = false;
       socket.emit('findMatch', { name: state.myName });
@@ -1478,6 +1513,7 @@
         'комната: ' + (state.roomId || '—'),
         'режим: ' + (state.mode || '—') + (state.running ? ' (идёт матч)' : ''),
       ];
+      if (state.buildProblem) lines.push('ВНИМАНИЕ: ' + state.buildProblem);
       if (st) {
         const dataVia = st.link === 'p2p' ? 'P2P напрямую'
           : st.link === 'mail' ? 'через резервный канал'
