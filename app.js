@@ -16,7 +16,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v3.1.0';
+  window.__appBuild = 'v3.2.0';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -602,7 +602,7 @@ window.addEventListener('unhandledrejection', (e) => {
     oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppBurn: $('oppBurn'),
     myTrt: $('myTrt'), oppTrt: $('oppTrt'),
     youPanel: document.querySelector('.panel-you'), oppPanel: document.querySelector('.panel-opp'),
-    leaveBtn: $('leaveBtn'), surrenderBtn: $('surrenderBtn'), matchStatus: $('matchStatus'),
+    leaveBtn: $('leaveBtn'), surrenderBtn: $('surrenderBtn'), soloBtn: $('soloBtn'), matchStatus: $('matchStatus'),
     // result
     resultTitle: $('resultTitle'), resultReason: $('resultReason'),
     resYouName: $('resYouName'), resOppName: $('resOppName'),
@@ -1161,6 +1161,10 @@ window.addEventListener('unhandledrejection', (e) => {
     els.resultReason.textContent = rtxt;
 
     els.rematchBtn.style.display = state.mode === 'online' ? '' : 'none';
+    if (els.soloBtn) {
+      const canSolo = state.oppLeft && state.myGame && !state.meDead;
+      els.soloBtn.hidden = !canSolo;
+    }
     els.rematchHint.textContent = '';
     if (els.saveMsg) els.saveMsg.textContent = '';
     publishScore(myScore);
@@ -1388,11 +1392,30 @@ window.addEventListener('unhandledrejection', (e) => {
     if (state.mode !== 'online') return;
     state.oppLeft = true;
     state.oppLeftReason = (data && data.reason) || 'leave';
+    // счёт соперника фиксируется на моменте выхода
     if (data && typeof data.score === 'number') state.oppScore = data.score;
     if (data && typeof data.lines === 'number') state.oppLines = data.lines;
     const what = state.oppLeftReason === 'surrender' ? 'сдался' : 'вышел';
-    setBanner('Соперник ' + what + ' — доигрывай сам. Очки пойдут в таблицу лидеров.');
-    setStatus('СОПЕРНИК ' + (state.oppLeftReason === 'surrender' ? 'СДАЛСЯ' : 'ВЫШЕЛ') + ' · ДОИГРЫВАЙ САМ');
+    setBanner('Соперник ' + what + '. Счёт зафиксирован — победа твоя.');
+    showResult({
+      winnerId: 'me',
+      reason: state.oppLeftReason,
+      myScore: state.myGame ? state.myGame.score : 0,
+      oppScore: state.oppScore || 0,
+      myLines: state.myGame ? state.myGame.lines : 0,
+      oppLines: state.oppLines || 0,
+    });
+  });
+
+  // вернуться в свой стакан и доиграть одному (очки потом обновятся в таблице)
+  if (els.soloBtn) els.soloBtn.addEventListener('click', () => {
+    if (!state.oppLeft) return;
+    state.resultShown = false;
+    state.running = true;
+    state.lastTs = 0;
+    state.rafId = requestAnimationFrame(loop);
+    showScreen('game');
+    setStatus('ДОИГРЫВАЕШЬ ОДИН · ОЧКИ ИДУТ В ТАБЛИЦУ');
   });
 
   socket.on('rematchVote', () => {
@@ -1795,6 +1818,9 @@ window.addEventListener('unhandledrejection', (e) => {
         if (st.signal) lines.push('знакомство: ' + st.signal);
         if (typeof st.recoveries === 'number') lines.push('переподключений: ' + st.recoveries);
         lines.push('сборка соперника: ' + (st.oppVer ? 'v' + String(st.oppVer).replace(/^v+/, '') : 'неизвестна'));
+        if (typeof st.searchByClick === 'number') {
+          lines.push('запусков поиска: кнопкой ' + st.searchByClick + ' · сторожем ' + st.searchByWatch);
+        }
         if (typeof st.qHellos === 'number') {
           lines.push('поиск: объявлений видел ' + st.qHellos + ' · последнее от ' + (st.qLastPeer || '—') + ' · комнат входов ' + (st.qRooms || 0));
         }

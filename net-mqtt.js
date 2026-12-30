@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v3.1.0';
+  window.__netBuild = 'v3.2.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -460,6 +460,22 @@
     }
 
     // добавляем сообщение в свою ячейку и перезаписываем её целиком
+    const MB_MAX_BYTES = 16000;   // с запасом ниже лимита правил (20000)
+
+    // Держим ячейку компактной: одно состояние, один offer/answer, один hb.
+    function mbCompact(list) {
+      const keepTypes = ['rtc-offer', 'rtc-answer', 'state', 'hb', 'away', 'back'];
+      let arr = list.slice();
+      keepTypes.forEach((t) => {
+        let seen = 0;
+        for (let i = arr.length - 1; i >= 0; i--) {
+          if (arr[i] && arr[i].t === t) { seen++; if (seen > 1) arr.splice(i, 1); }
+        }
+      });
+      while (arr.length > 1 && JSON.stringify(arr).length > MB_MAX_BYTES) arr.splice(0, 1);
+      return arr;
+    }
+
     function mbPublish(obj) {
       if (mbClosed || !mbSlot) return;
       if (p2pReady) mbOut = mbOut.filter((m) => m.t !== 'rtc-offer' && m.t !== 'rtc-answer');
@@ -469,6 +485,7 @@
       env.seq = mbOutSeq;
       mbOut.push(env);
       if (mbOut.length > TDB_KEEP) mbOut = mbOut.slice(-TDB_KEEP);
+      mbOut = mbCompact(mbOut);
       mbFlush();
     }
 
@@ -478,6 +495,7 @@
     function mbFlush() {
       if (mbClosed || !mbSlot) return;
       const key = mbSlot;
+      mbOut = mbCompact(mbOut);
       const value = JSON.stringify(mbOut);
       fbWrite(key, value);
       if (tdbQuiet()) return;
@@ -678,7 +696,7 @@
       if (m.ts && Date.now() - m.ts > 15000) return;   // запас на расхождение часов
       if (m.t === 'hello') {
         qHellos++; qLastPeer = String(m.id).slice(0, 12);
-        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
+        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name, room: m.room });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
         // старые сборки всё ещё зовут приглашением — не отказываем
         joinRoom(m.room, m.id, m.name || 'Игрок');
@@ -700,6 +718,9 @@
     let lastStateReq = 0;
     let roomWatch = null;
     let autoSearch = false;   // поиск запущен игроком, а не сторожем
+    let cancelAt = 0;         // когда нажали «отмена»
+    let searchByClick = 0;
+    let searchByWatch = 0;
 
     // Соседние окна этой же игры в этом браузере. Забытая вкладка продолжает искать
     // и «подхватывает» игрока вместо настоящего соперника: имя то же, матч не идёт.
@@ -753,7 +774,7 @@
         if (inMatch || ended || !roomId) return;
         const again = autoSearch;
         resetRoom();
-        if (again) startSearch(myName);   // после «отмены» сами не начинаем
+        if (again) startSearch(myName, 'watch');   // после «отмены» сами не начинаем
       }, seconds * 1000);
     }
     let stateSends = 0;
@@ -950,6 +971,7 @@
         relay2: FB_URL ? (FB_URL.split('//')[1] || FB_URL).split('/')[0] : '',
         relay2Writes: fbWrites,
         relay2Fails: fbFails,
+        mailFails2: mbFails,
         relay2Reads: fbReads,
         relay2Stream: fbStreamOk ? 'поток' : (fbStreamSlot ? 'поток недоступен' : 'нет'),
         queueWrites: mbqWrites,
@@ -970,6 +992,8 @@
         qHellos,
         qLastPeer,
         qRooms,
+        searchByClick,
+        searchByWatch,
         tabsOther: tabs.size,
       };
     }
@@ -1018,8 +1042,14 @@
     }
 
     /* ---------------- очередь / поиск ---------------- */
-    function startSearch(name) {
+    function startSearch(name, cause) {
       myName = name || myName;
+      if (cause === 'watch') {
+        if (!autoSearch || Date.now() - cancelAt < 1500) return;   // после «отмены» не начинаем
+        searchByWatch++;
+      } else {
+        searchByClick++;
+      }
       // После матча в модуле остаются старая комната и флаг приглашения. Из-за них
       // условие «!invited && !roomId» не давало ни создать комнату, ни войти —
       // поиск молча висел, помогала только перезагрузка страницы.
@@ -1057,7 +1087,7 @@
       if (m.t === 'hello') {
         qHellos++; qLastPeer = String(m.id).slice(0, 12);
         recentHellos.set(m.id, Date.now());
-        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
+        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name, room: m.room });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
         joinRoom(m.room, m.id, m.name || 'Игрок');
       }
@@ -1076,7 +1106,7 @@
     function enterPairedRoom(peer) {
       if (!peer || !peer.id || peer.id === myId) return;
       if (!searching || roomId || inMatch || ended) return;
-      const room = pairedRoom(myId, peer.id);
+      const room = (peer.room && String(peer.room).length > 3) ? String(peer.room) : pairedRoom(myId, peer.id);
       const host = myId < String(peer.id);
       qRooms++;
       stopSearch();
@@ -1495,6 +1525,7 @@
           break;
         case 'cancelQueue':
           autoSearch = false;
+          cancelAt = Date.now();
           stopSearch();
           if (!inMatch) resetRoom();
           break;

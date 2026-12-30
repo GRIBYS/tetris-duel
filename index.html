@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v3.1.0">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v3.2.0">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -532,6 +532,7 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
         </div>
       </div>
       <div class="result-actions">
+        <button id="soloBtn" class="btn" hidden>ДОИГРАТЬ ОДНОМУ</button>
         <button id="rematchBtn" class="btn">РЕВАНШ</button>
         <button id="toLobbyBtn" class="btn btn-ghost">В МЕНЮ</button>
       </div>
@@ -542,9 +543,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v3.1.0" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v3.2.0" title="">·</span></footer>
 
-<script src="config.js?v3.1.0"></script>
+<script src="config.js?v3.2.0"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -788,7 +789,24 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
     try {
       d = await authPost('signUp', { email: emailFor(login), password: pass, returnSecureToken: true });
     } catch (e) {
-      if (e.code === 'EMAIL_EXISTS') throw new Error('Такой логин уже занят');
+      if (e.code === 'EMAIL_EXISTS') {
+        // Аккаунт в Firebase уже есть (например, после очистки базы). Пробуем войти
+        // с этим паролем и заново создать записи — логин остаётся тем же.
+        try {
+          const d2 = await authPost('signInWithPassword', {
+            email: emailFor(login), password: pass, returnSecureToken: true,
+          });
+          const uid2 = d2.localId;
+          await fbPut(NS2 + '/users/' + uid2, { login, best: 0, at: Date.now() }, d2.idToken).catch(() => {});
+          await fbPut(NS2 + '/logins/' + key, uid2, d2.idToken).catch(() => {});
+          await fbPut(NS2 + '/board/' + uid2, { name: login, best: 0, at: Date.now() }, d2.idToken).catch(() => {});
+          memPass = pass;
+          saveSession({ login, uid: uid2, key, best: 0, token: d2.idToken, refresh: d2.refreshToken });
+          return session;
+        } catch (e2) {
+          throw new Error('Такой логин уже занят');
+        }
+      }
       const t = failText(e);
       throw new Error(t || 'Не удалось создать аккаунт');
     }
@@ -1092,7 +1110,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v3.1.0';
+  window.__netBuild = 'v3.2.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1532,6 +1550,22 @@ safe-buffer/index.js:
     }
 
     // добавляем сообщение в свою ячейку и перезаписываем её целиком
+    const MB_MAX_BYTES = 16000;   // с запасом ниже лимита правил (20000)
+
+    // Держим ячейку компактной: одно состояние, один offer/answer, один hb.
+    function mbCompact(list) {
+      const keepTypes = ['rtc-offer', 'rtc-answer', 'state', 'hb', 'away', 'back'];
+      let arr = list.slice();
+      keepTypes.forEach((t) => {
+        let seen = 0;
+        for (let i = arr.length - 1; i >= 0; i--) {
+          if (arr[i] && arr[i].t === t) { seen++; if (seen > 1) arr.splice(i, 1); }
+        }
+      });
+      while (arr.length > 1 && JSON.stringify(arr).length > MB_MAX_BYTES) arr.splice(0, 1);
+      return arr;
+    }
+
     function mbPublish(obj) {
       if (mbClosed || !mbSlot) return;
       if (p2pReady) mbOut = mbOut.filter((m) => m.t !== 'rtc-offer' && m.t !== 'rtc-answer');
@@ -1541,6 +1575,7 @@ safe-buffer/index.js:
       env.seq = mbOutSeq;
       mbOut.push(env);
       if (mbOut.length > TDB_KEEP) mbOut = mbOut.slice(-TDB_KEEP);
+      mbOut = mbCompact(mbOut);
       mbFlush();
     }
 
@@ -1550,6 +1585,7 @@ safe-buffer/index.js:
     function mbFlush() {
       if (mbClosed || !mbSlot) return;
       const key = mbSlot;
+      mbOut = mbCompact(mbOut);
       const value = JSON.stringify(mbOut);
       fbWrite(key, value);
       if (tdbQuiet()) return;
@@ -1750,7 +1786,7 @@ safe-buffer/index.js:
       if (m.ts && Date.now() - m.ts > 15000) return;   // запас на расхождение часов
       if (m.t === 'hello') {
         qHellos++; qLastPeer = String(m.id).slice(0, 12);
-        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
+        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name, room: m.room });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
         // старые сборки всё ещё зовут приглашением — не отказываем
         joinRoom(m.room, m.id, m.name || 'Игрок');
@@ -1772,6 +1808,9 @@ safe-buffer/index.js:
     let lastStateReq = 0;
     let roomWatch = null;
     let autoSearch = false;   // поиск запущен игроком, а не сторожем
+    let cancelAt = 0;         // когда нажали «отмена»
+    let searchByClick = 0;
+    let searchByWatch = 0;
 
     // Соседние окна этой же игры в этом браузере. Забытая вкладка продолжает искать
     // и «подхватывает» игрока вместо настоящего соперника: имя то же, матч не идёт.
@@ -1825,7 +1864,7 @@ safe-buffer/index.js:
         if (inMatch || ended || !roomId) return;
         const again = autoSearch;
         resetRoom();
-        if (again) startSearch(myName);   // после «отмены» сами не начинаем
+        if (again) startSearch(myName, 'watch');   // после «отмены» сами не начинаем
       }, seconds * 1000);
     }
     let stateSends = 0;
@@ -2022,6 +2061,7 @@ safe-buffer/index.js:
         relay2: FB_URL ? (FB_URL.split('//')[1] || FB_URL).split('/')[0] : '',
         relay2Writes: fbWrites,
         relay2Fails: fbFails,
+        mailFails2: mbFails,
         relay2Reads: fbReads,
         relay2Stream: fbStreamOk ? 'поток' : (fbStreamSlot ? 'поток недоступен' : 'нет'),
         queueWrites: mbqWrites,
@@ -2042,6 +2082,8 @@ safe-buffer/index.js:
         qHellos,
         qLastPeer,
         qRooms,
+        searchByClick,
+        searchByWatch,
         tabsOther: tabs.size,
       };
     }
@@ -2090,8 +2132,14 @@ safe-buffer/index.js:
     }
 
     /* ---------------- очередь / поиск ---------------- */
-    function startSearch(name) {
+    function startSearch(name, cause) {
       myName = name || myName;
+      if (cause === 'watch') {
+        if (!autoSearch || Date.now() - cancelAt < 1500) return;   // после «отмены» не начинаем
+        searchByWatch++;
+      } else {
+        searchByClick++;
+      }
       // После матча в модуле остаются старая комната и флаг приглашения. Из-за них
       // условие «!invited && !roomId» не давало ни создать комнату, ни войти —
       // поиск молча висел, помогала только перезагрузка страницы.
@@ -2129,7 +2177,7 @@ safe-buffer/index.js:
       if (m.t === 'hello') {
         qHellos++; qLastPeer = String(m.id).slice(0, 12);
         recentHellos.set(m.id, Date.now());
-        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
+        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name, room: m.room });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
         joinRoom(m.room, m.id, m.name || 'Игрок');
       }
@@ -2148,7 +2196,7 @@ safe-buffer/index.js:
     function enterPairedRoom(peer) {
       if (!peer || !peer.id || peer.id === myId) return;
       if (!searching || roomId || inMatch || ended) return;
-      const room = pairedRoom(myId, peer.id);
+      const room = (peer.room && String(peer.room).length > 3) ? String(peer.room) : pairedRoom(myId, peer.id);
       const host = myId < String(peer.id);
       qRooms++;
       stopSearch();
@@ -2567,6 +2615,7 @@ safe-buffer/index.js:
           break;
         case 'cancelQueue':
           autoSearch = false;
+          cancelAt = Date.now();
           stopSearch();
           if (!inMatch) resetRoom();
           break;
@@ -2669,7 +2718,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v3.1.0';
+  window.__appBuild = 'v3.2.0';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -3255,7 +3304,7 @@ window.addEventListener('unhandledrejection', (e) => {
     oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppBurn: $('oppBurn'),
     myTrt: $('myTrt'), oppTrt: $('oppTrt'),
     youPanel: document.querySelector('.panel-you'), oppPanel: document.querySelector('.panel-opp'),
-    leaveBtn: $('leaveBtn'), surrenderBtn: $('surrenderBtn'), matchStatus: $('matchStatus'),
+    leaveBtn: $('leaveBtn'), surrenderBtn: $('surrenderBtn'), soloBtn: $('soloBtn'), matchStatus: $('matchStatus'),
     // result
     resultTitle: $('resultTitle'), resultReason: $('resultReason'),
     resYouName: $('resYouName'), resOppName: $('resOppName'),
@@ -3814,6 +3863,10 @@ window.addEventListener('unhandledrejection', (e) => {
     els.resultReason.textContent = rtxt;
 
     els.rematchBtn.style.display = state.mode === 'online' ? '' : 'none';
+    if (els.soloBtn) {
+      const canSolo = state.oppLeft && state.myGame && !state.meDead;
+      els.soloBtn.hidden = !canSolo;
+    }
     els.rematchHint.textContent = '';
     if (els.saveMsg) els.saveMsg.textContent = '';
     publishScore(myScore);
@@ -4041,11 +4094,30 @@ window.addEventListener('unhandledrejection', (e) => {
     if (state.mode !== 'online') return;
     state.oppLeft = true;
     state.oppLeftReason = (data && data.reason) || 'leave';
+    // счёт соперника фиксируется на моменте выхода
     if (data && typeof data.score === 'number') state.oppScore = data.score;
     if (data && typeof data.lines === 'number') state.oppLines = data.lines;
     const what = state.oppLeftReason === 'surrender' ? 'сдался' : 'вышел';
-    setBanner('Соперник ' + what + ' — доигрывай сам. Очки пойдут в таблицу лидеров.');
-    setStatus('СОПЕРНИК ' + (state.oppLeftReason === 'surrender' ? 'СДАЛСЯ' : 'ВЫШЕЛ') + ' · ДОИГРЫВАЙ САМ');
+    setBanner('Соперник ' + what + '. Счёт зафиксирован — победа твоя.');
+    showResult({
+      winnerId: 'me',
+      reason: state.oppLeftReason,
+      myScore: state.myGame ? state.myGame.score : 0,
+      oppScore: state.oppScore || 0,
+      myLines: state.myGame ? state.myGame.lines : 0,
+      oppLines: state.oppLines || 0,
+    });
+  });
+
+  // вернуться в свой стакан и доиграть одному (очки потом обновятся в таблице)
+  if (els.soloBtn) els.soloBtn.addEventListener('click', () => {
+    if (!state.oppLeft) return;
+    state.resultShown = false;
+    state.running = true;
+    state.lastTs = 0;
+    state.rafId = requestAnimationFrame(loop);
+    showScreen('game');
+    setStatus('ДОИГРЫВАЕШЬ ОДИН · ОЧКИ ИДУТ В ТАБЛИЦУ');
   });
 
   socket.on('rematchVote', () => {
@@ -4448,6 +4520,9 @@ window.addEventListener('unhandledrejection', (e) => {
         if (st.signal) lines.push('знакомство: ' + st.signal);
         if (typeof st.recoveries === 'number') lines.push('переподключений: ' + st.recoveries);
         lines.push('сборка соперника: ' + (st.oppVer ? 'v' + String(st.oppVer).replace(/^v+/, '') : 'неизвестна'));
+        if (typeof st.searchByClick === 'number') {
+          lines.push('запусков поиска: кнопкой ' + st.searchByClick + ' · сторожем ' + st.searchByWatch);
+        }
         if (typeof st.qHellos === 'number') {
           lines.push('поиск: объявлений видел ' + st.qHellos + ' · последнее от ' + (st.qLastPeer || '—') + ' · комнат входов ' + (st.qRooms || 0));
         }

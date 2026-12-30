@@ -240,7 +240,24 @@
     try {
       d = await authPost('signUp', { email: emailFor(login), password: pass, returnSecureToken: true });
     } catch (e) {
-      if (e.code === 'EMAIL_EXISTS') throw new Error('Такой логин уже занят');
+      if (e.code === 'EMAIL_EXISTS') {
+        // Аккаунт в Firebase уже есть (например, после очистки базы). Пробуем войти
+        // с этим паролем и заново создать записи — логин остаётся тем же.
+        try {
+          const d2 = await authPost('signInWithPassword', {
+            email: emailFor(login), password: pass, returnSecureToken: true,
+          });
+          const uid2 = d2.localId;
+          await fbPut(NS2 + '/users/' + uid2, { login, best: 0, at: Date.now() }, d2.idToken).catch(() => {});
+          await fbPut(NS2 + '/logins/' + key, uid2, d2.idToken).catch(() => {});
+          await fbPut(NS2 + '/board/' + uid2, { name: login, best: 0, at: Date.now() }, d2.idToken).catch(() => {});
+          memPass = pass;
+          saveSession({ login, uid: uid2, key, best: 0, token: d2.idToken, refresh: d2.refreshToken });
+          return session;
+        } catch (e2) {
+          throw new Error('Такой логин уже занят');
+        }
+      }
       const t = failText(e);
       throw new Error(t || 'Не удалось создать аккаунт');
     }
