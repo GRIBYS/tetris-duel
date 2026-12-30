@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v3.0.0">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v3.1.0">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -542,9 +542,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v3.0.0" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v3.1.0" title="">·</span></footer>
 
-<script src="config.js?v3.0.0"></script>
+<script src="config.js?v3.1.0"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -708,7 +708,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
     notify();
   }
 
-  function normLogin(login) { return String(login || '').trim(); }
+  // Логин без учёта регистра: «Gribys» и «gribys» — один и тот же аккаунт.
+  // Раньше смена регистра создавала второй аккаунт.
+  function normLogin(login) { return String(login || '').trim().toLowerCase(); }
 
   function checkCreds(login, pass) {
     if (login.length < 2) return 'Логин короче 2 символов';
@@ -1090,7 +1092,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v3.0.0';
+  window.__netBuild = 'v3.1.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -1747,6 +1749,7 @@ safe-buffer/index.js:
       }
       if (m.ts && Date.now() - m.ts > 15000) return;   // запас на расхождение часов
       if (m.t === 'hello') {
+        qHellos++; qLastPeer = String(m.id).slice(0, 12);
         if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
         // старые сборки всё ещё зовут приглашением — не отказываем
@@ -1827,6 +1830,11 @@ safe-buffer/index.js:
     }
     let stateSends = 0;
     let oppSends = -1;
+    let qHellos = 0;        // сколько объявлений о поиске увидели
+    let qLastPeer = '';      // от кого последнее объявление
+    let qRooms = 0;          // сколько раз входили в комнату из поиска
+    let inMatchOnce = false;
+    let oppGone = false;   // соперник сдался/вышел — свой матч доигрываем без сети
     let p2pRetry = null;
     let p2pAttempts = 0;
 
@@ -2031,6 +2039,9 @@ safe-buffer/index.js:
         oppVer,
         stateSends,
         oppSends,
+        qHellos,
+        qLastPeer,
+        qRooms,
         tabsOther: tabs.size,
       };
     }
@@ -2116,6 +2127,7 @@ safe-buffer/index.js:
     function onQueueMessage(m) {
       if (!m || !m.id || m.id === myId) return;
       if (m.t === 'hello') {
+        qHellos++; qLastPeer = String(m.id).slice(0, 12);
         recentHellos.set(m.id, Date.now());
         if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
@@ -2138,6 +2150,7 @@ safe-buffer/index.js:
       if (!searching || roomId || inMatch || ended) return;
       const room = pairedRoom(myId, peer.id);
       const host = myId < String(peer.id);
+      qRooms++;
       stopSearch();
       invited = true;
       roomId = room;
@@ -2278,9 +2291,9 @@ safe-buffer/index.js:
         fire('rematchVote', {});
         if (rematchVotes.has(myId) && rematchVotes.size >= 2) maybeStartRematch();
       } else if (m.t === 'surrender') {
-        if (inMatch && !ended) endMatch(myId, 'surrender');   // соперник сдался — наша победа
+        if (inMatch && !ended) opponentGone('surrender');   // соперник сдался — доигрываем сами
       } else if (m.t === 'bye') {
-        if (inMatch && !ended) endMatch(myId, 'leave');
+        if (inMatch && !ended) opponentGone('leave');
         else if (!inMatch) resetRoom();
       }
     }
@@ -2352,6 +2365,8 @@ safe-buffer/index.js:
       oppDead = false;
       finishing = false;
       unsubscribeTopic(QUEUE);
+      inMatchOnce = false;
+      oppGone = false;
       matchSeed = seedFor(at, seed);
       matchEnd = at + duration;
       lastSeen = Date.now();
@@ -2472,6 +2487,21 @@ safe-buffer/index.js:
       }, 1600);
     }
 
+    // Соперник сдался или вышел: свой матч НЕ обрываем — игрок доигрывает сам,
+    // а очки всё равно попадут в таблицу. Победа засчитывается ему.
+    function opponentGone(reason) {
+      if (ended || !inMatch) return;
+      oppGone = true;
+      ended = true;
+      inMatch = false;
+      clearInterval(hbTimer);
+      clearInterval(silenceTimer);
+      clearInterval(timeEndTimer);
+      clearInterval(p2pRetry);
+      p2pRetry = null;
+      fire('opponentLeft', { reason, name: oppName, score: scores.opp, lines: lines.opp });
+    }
+
     function endMatch(winnerId, reason) {
       if (ended) return;
       ended = true;
@@ -2512,6 +2542,7 @@ safe-buffer/index.js:
       oppId = null;
       inMatch = false;
       ended = false;
+      oppGone = false;
       rematchVotes.clear();
       finalOpp = null;
       meDead = false;
@@ -2550,7 +2581,7 @@ safe-buffer/index.js:
         case 'gameState': {
           // Игра идёт, а модуль считает матч завершённым — значит «начали» до нас
           // не дошло. Без этого мы молчали бы весь матч: соперник не видел ничего.
-          if (ended && roomId) {
+          if (ended && roomId && !oppGone) {
             ended = false; inMatch = true; lastSeen = Date.now();
             silenceWarned = false; lastStateReq = 0;
             if (!matchStartedAt || matchStartedAt > Date.now()) matchStartedAt = Date.now();
@@ -2638,7 +2669,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v3.0.0';
+  window.__appBuild = 'v3.1.0';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -3581,6 +3612,17 @@ window.addEventListener('unhandledrejection', (e) => {
         // и только потом сравниваем очки.
         state.meDead = true;
         if (state.mode === 'online') socket.emit('topOut');
+        if (state.mode === 'online' && state.oppLeft) {
+          showResult({
+            winnerId: 'me',
+            reason: state.oppLeftReason || 'leave',
+            myScore: state.myGame ? state.myGame.score : 0,
+            oppScore: state.oppScore || 0,
+            myLines: state.myGame ? state.myGame.lines : 0,
+            oppLines: state.oppLines || 0,
+          });
+          return;
+        }
         setStatus('ТВОЙ СТАКАН ПЕРЕПОЛНЕН · ЖДЁМ СОПЕРНИКА');
       },
     });
@@ -3646,6 +3688,8 @@ window.addEventListener('unhandledrejection', (e) => {
     state.matchEnd = 0; // без ограничения по времени
     state.lastTs = 0;
     state.running = true;
+    state.oppLeft = false;
+    state.oppLeftReason = '';
     state.rafId = requestAnimationFrame(loop);
     startNetPump();
     Sound.init();
@@ -3738,6 +3782,8 @@ window.addEventListener('unhandledrejection', (e) => {
 
     let win;
     els.resultTitle.className = 'result-title';
+    if (reason === 'surrender') reasons.surrender = 'СОПЕРНИК СДАЛСЯ';
+    if (reason === 'leave') reasons.leave = 'СОПЕРНИК ПОКИНУЛ МАТЧ';
     if (winnerId === 'draw') {
       win = null;
       els.resultTitle.textContent = 'НИЧЬЯ';
@@ -3761,6 +3807,9 @@ window.addEventListener('unhandledrejection', (e) => {
       if (win === null) rtxt = 'СЧЁТ РАВНЫЙ';
       else if (win) rtxt = 'У СОПЕРНИКА МЕНЬШЕ ОЧКОВ';
       else rtxt = 'У СОПЕРНИКА БОЛЬШЕ ОЧКОВ';
+    }
+    if (!win && (reason === 'surrender' || reason === 'leave')) {
+      rtxt = reason === 'surrender' ? 'ВЫ СДАЛИСЬ' : 'ВЫ ВЫШЛИ ИЗ МАТЧА';
     }
     els.resultReason.textContent = rtxt;
 
@@ -3986,6 +4035,17 @@ window.addEventListener('unhandledrejection', (e) => {
     const oppLines = data.lines ? (data.lines[oppId] || 0) : (state.oppLines || 0);
     state.roomId = state.roomId; // комнату сохраняем для реванша
     showResult({ winnerId, reason: data.reason, myScore, oppScore, myLines, oppLines });
+  });
+
+  socket.on('opponentLeft', (data) => {
+    if (state.mode !== 'online') return;
+    state.oppLeft = true;
+    state.oppLeftReason = (data && data.reason) || 'leave';
+    if (data && typeof data.score === 'number') state.oppScore = data.score;
+    if (data && typeof data.lines === 'number') state.oppLines = data.lines;
+    const what = state.oppLeftReason === 'surrender' ? 'сдался' : 'вышел';
+    setBanner('Соперник ' + what + ' — доигрывай сам. Очки пойдут в таблицу лидеров.');
+    setStatus('СОПЕРНИК ' + (state.oppLeftReason === 'surrender' ? 'СДАЛСЯ' : 'ВЫШЕЛ') + ' · ДОИГРЫВАЙ САМ');
   });
 
   socket.on('rematchVote', () => {
@@ -4388,6 +4448,9 @@ window.addEventListener('unhandledrejection', (e) => {
         if (st.signal) lines.push('знакомство: ' + st.signal);
         if (typeof st.recoveries === 'number') lines.push('переподключений: ' + st.recoveries);
         lines.push('сборка соперника: ' + (st.oppVer ? 'v' + String(st.oppVer).replace(/^v+/, '') : 'неизвестна'));
+        if (typeof st.qHellos === 'number') {
+          lines.push('поиск: объявлений видел ' + st.qHellos + ' · последнее от ' + (st.qLastPeer || '—') + ' · комнат входов ' + (st.qRooms || 0));
+        }
         lines.push('окон игры в этом браузере: ' + (typeof st.tabsOther === 'number' ? st.tabsOther + ' (кроме этого)' : '—'));
         lines.push('состояний от меня: ' + (st.stateSends || 0) + ' · от соперника: ' + (st.oppSends >= 0 ? st.oppSends : 'молчит'));
         if (window.__tdErrors && window.__tdErrors.length) lines.push('ошибки страницы: ' + window.__tdErrors.length + ' · ' + window.__tdErrors[window.__tdErrors.length - 1]);

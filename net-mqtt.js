@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v3.0.0';
+  window.__netBuild = 'v3.1.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -677,6 +677,7 @@
       }
       if (m.ts && Date.now() - m.ts > 15000) return;   // запас на расхождение часов
       if (m.t === 'hello') {
+        qHellos++; qLastPeer = String(m.id).slice(0, 12);
         if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
         // старые сборки всё ещё зовут приглашением — не отказываем
@@ -757,6 +758,11 @@
     }
     let stateSends = 0;
     let oppSends = -1;
+    let qHellos = 0;        // сколько объявлений о поиске увидели
+    let qLastPeer = '';      // от кого последнее объявление
+    let qRooms = 0;          // сколько раз входили в комнату из поиска
+    let inMatchOnce = false;
+    let oppGone = false;   // соперник сдался/вышел — свой матч доигрываем без сети
     let p2pRetry = null;
     let p2pAttempts = 0;
 
@@ -961,6 +967,9 @@
         oppVer,
         stateSends,
         oppSends,
+        qHellos,
+        qLastPeer,
+        qRooms,
         tabsOther: tabs.size,
       };
     }
@@ -1046,6 +1055,7 @@
     function onQueueMessage(m) {
       if (!m || !m.id || m.id === myId) return;
       if (m.t === 'hello') {
+        qHellos++; qLastPeer = String(m.id).slice(0, 12);
         recentHellos.set(m.id, Date.now());
         if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
@@ -1068,6 +1078,7 @@
       if (!searching || roomId || inMatch || ended) return;
       const room = pairedRoom(myId, peer.id);
       const host = myId < String(peer.id);
+      qRooms++;
       stopSearch();
       invited = true;
       roomId = room;
@@ -1208,9 +1219,9 @@
         fire('rematchVote', {});
         if (rematchVotes.has(myId) && rematchVotes.size >= 2) maybeStartRematch();
       } else if (m.t === 'surrender') {
-        if (inMatch && !ended) endMatch(myId, 'surrender');   // соперник сдался — наша победа
+        if (inMatch && !ended) opponentGone('surrender');   // соперник сдался — доигрываем сами
       } else if (m.t === 'bye') {
-        if (inMatch && !ended) endMatch(myId, 'leave');
+        if (inMatch && !ended) opponentGone('leave');
         else if (!inMatch) resetRoom();
       }
     }
@@ -1282,6 +1293,8 @@
       oppDead = false;
       finishing = false;
       unsubscribeTopic(QUEUE);
+      inMatchOnce = false;
+      oppGone = false;
       matchSeed = seedFor(at, seed);
       matchEnd = at + duration;
       lastSeen = Date.now();
@@ -1402,6 +1415,21 @@
       }, 1600);
     }
 
+    // Соперник сдался или вышел: свой матч НЕ обрываем — игрок доигрывает сам,
+    // а очки всё равно попадут в таблицу. Победа засчитывается ему.
+    function opponentGone(reason) {
+      if (ended || !inMatch) return;
+      oppGone = true;
+      ended = true;
+      inMatch = false;
+      clearInterval(hbTimer);
+      clearInterval(silenceTimer);
+      clearInterval(timeEndTimer);
+      clearInterval(p2pRetry);
+      p2pRetry = null;
+      fire('opponentLeft', { reason, name: oppName, score: scores.opp, lines: lines.opp });
+    }
+
     function endMatch(winnerId, reason) {
       if (ended) return;
       ended = true;
@@ -1442,6 +1470,7 @@
       oppId = null;
       inMatch = false;
       ended = false;
+      oppGone = false;
       rematchVotes.clear();
       finalOpp = null;
       meDead = false;
@@ -1480,7 +1509,7 @@
         case 'gameState': {
           // Игра идёт, а модуль считает матч завершённым — значит «начали» до нас
           // не дошло. Без этого мы молчали бы весь матч: соперник не видел ничего.
-          if (ended && roomId) {
+          if (ended && roomId && !oppGone) {
             ended = false; inMatch = true; lastSeen = Date.now();
             silenceWarned = false; lastStateReq = 0;
             if (!matchStartedAt || matchStartedAt > Date.now()) matchStartedAt = Date.now();

@@ -160,7 +160,9 @@
     notify();
   }
 
-  function normLogin(login) { return String(login || '').trim(); }
+  // Логин без учёта регистра: «Gribys» и «gribys» — один и тот же аккаунт.
+  // Раньше смена регистра создавала второй аккаунт.
+  function normLogin(login) { return String(login || '').trim().toLowerCase(); }
 
   function checkCreds(login, pass) {
     if (login.length < 2) return 'Логин короче 2 символов';

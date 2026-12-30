@@ -16,7 +16,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v3.0.0';
+  window.__appBuild = 'v3.1.0';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -959,6 +959,17 @@ window.addEventListener('unhandledrejection', (e) => {
         // и только потом сравниваем очки.
         state.meDead = true;
         if (state.mode === 'online') socket.emit('topOut');
+        if (state.mode === 'online' && state.oppLeft) {
+          showResult({
+            winnerId: 'me',
+            reason: state.oppLeftReason || 'leave',
+            myScore: state.myGame ? state.myGame.score : 0,
+            oppScore: state.oppScore || 0,
+            myLines: state.myGame ? state.myGame.lines : 0,
+            oppLines: state.oppLines || 0,
+          });
+          return;
+        }
         setStatus('ТВОЙ СТАКАН ПЕРЕПОЛНЕН · ЖДЁМ СОПЕРНИКА');
       },
     });
@@ -1024,6 +1035,8 @@ window.addEventListener('unhandledrejection', (e) => {
     state.matchEnd = 0; // без ограничения по времени
     state.lastTs = 0;
     state.running = true;
+    state.oppLeft = false;
+    state.oppLeftReason = '';
     state.rafId = requestAnimationFrame(loop);
     startNetPump();
     Sound.init();
@@ -1116,6 +1129,8 @@ window.addEventListener('unhandledrejection', (e) => {
 
     let win;
     els.resultTitle.className = 'result-title';
+    if (reason === 'surrender') reasons.surrender = 'СОПЕРНИК СДАЛСЯ';
+    if (reason === 'leave') reasons.leave = 'СОПЕРНИК ПОКИНУЛ МАТЧ';
     if (winnerId === 'draw') {
       win = null;
       els.resultTitle.textContent = 'НИЧЬЯ';
@@ -1139,6 +1154,9 @@ window.addEventListener('unhandledrejection', (e) => {
       if (win === null) rtxt = 'СЧЁТ РАВНЫЙ';
       else if (win) rtxt = 'У СОПЕРНИКА МЕНЬШЕ ОЧКОВ';
       else rtxt = 'У СОПЕРНИКА БОЛЬШЕ ОЧКОВ';
+    }
+    if (!win && (reason === 'surrender' || reason === 'leave')) {
+      rtxt = reason === 'surrender' ? 'ВЫ СДАЛИСЬ' : 'ВЫ ВЫШЛИ ИЗ МАТЧА';
     }
     els.resultReason.textContent = rtxt;
 
@@ -1364,6 +1382,17 @@ window.addEventListener('unhandledrejection', (e) => {
     const oppLines = data.lines ? (data.lines[oppId] || 0) : (state.oppLines || 0);
     state.roomId = state.roomId; // комнату сохраняем для реванша
     showResult({ winnerId, reason: data.reason, myScore, oppScore, myLines, oppLines });
+  });
+
+  socket.on('opponentLeft', (data) => {
+    if (state.mode !== 'online') return;
+    state.oppLeft = true;
+    state.oppLeftReason = (data && data.reason) || 'leave';
+    if (data && typeof data.score === 'number') state.oppScore = data.score;
+    if (data && typeof data.lines === 'number') state.oppLines = data.lines;
+    const what = state.oppLeftReason === 'surrender' ? 'сдался' : 'вышел';
+    setBanner('Соперник ' + what + ' — доигрывай сам. Очки пойдут в таблицу лидеров.');
+    setStatus('СОПЕРНИК ' + (state.oppLeftReason === 'surrender' ? 'СДАЛСЯ' : 'ВЫШЕЛ') + ' · ДОИГРЫВАЙ САМ');
   });
 
   socket.on('rematchVote', () => {
@@ -1766,6 +1795,9 @@ window.addEventListener('unhandledrejection', (e) => {
         if (st.signal) lines.push('знакомство: ' + st.signal);
         if (typeof st.recoveries === 'number') lines.push('переподключений: ' + st.recoveries);
         lines.push('сборка соперника: ' + (st.oppVer ? 'v' + String(st.oppVer).replace(/^v+/, '') : 'неизвестна'));
+        if (typeof st.qHellos === 'number') {
+          lines.push('поиск: объявлений видел ' + st.qHellos + ' · последнее от ' + (st.qLastPeer || '—') + ' · комнат входов ' + (st.qRooms || 0));
+        }
         lines.push('окон игры в этом браузере: ' + (typeof st.tabsOther === 'number' ? st.tabsOther + ' (кроме этого)' : '—'));
         lines.push('состояний от меня: ' + (st.stateSends || 0) + ' · от соперника: ' + (st.oppSends >= 0 ? st.oppSends : 'молчит'));
         if (window.__tdErrors && window.__tdErrors.length) lines.push('ошибки страницы: ' + window.__tdErrors.length + ' · ' + window.__tdErrors[window.__tdErrors.length - 1]);
