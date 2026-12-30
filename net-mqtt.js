@@ -20,7 +20,7 @@
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.6.3';
+  window.__netBuild = 'v3.0.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -43,8 +43,8 @@
   const HELLO_MS = 1200;
   const STATE_MS = 250;
   const HB_MS = 5000;
-  const SILENCE_WARN_MS = 15000;
-  const SILENCE_MS = 45000;
+  const SILENCE_WARN_MS = 8000;
+  const SILENCE_MS = 90000;
   const AWAY_SILENCE_MS = 180000;
   const PAIR_DELAY = 900;
 
@@ -95,6 +95,8 @@
     let silenceWarned = false;
     let lastStateSent = 0;
     let pendingStart = null;
+    let startRetry = null;   // повтор сообщения «начали» (сеть теряет пакеты)
+    let startWatch = null;   // сторож у гостя: не пришёл старт — просим ещё раз
     let timeEndTimer = null;
     let matchSeed = 0;
     // Матч идёт без ограничения по времени: до первого переполненного стакана.
@@ -425,6 +427,11 @@
 
     function checkStall() {
       if (!inMatch || ended) return;
+      // канал «открыт», но по нему давно ничего не приходило — он мёртвый
+      if (p2pReady) {
+        const base = lastP2PAt || matchStartedAt;
+        if (Date.now() - base > 5000) { p2pReady = false; p2pSuspect = true; }
+      }
       if (dataStalled()) p2pSuspect = true;
       // страховка: даже если цепочка отправки состояния почему-то не сработала,
       // соперник всё равно получит свежие данные через резервный канал
@@ -500,7 +507,6 @@
     // дублируем состояние своей игры в резервный канал — реже, чем по P2P.
     function mbRelayState(env, force) {
       if (mbClosed || !mbSlot || ended) return;
-      if (p2pReady && !force && !p2pSuspect) return;
       const now = Date.now();
       if (now - mbLastStateSentAt < TDB_STATE_MS) return;
       mbLastStateSentAt = now;
@@ -535,7 +541,6 @@
               mbPeerSeq = seq;
             }
             if (m.ts && Date.now() - m.ts > TDB_FRESH_MS) return;
-            if (m.ts && m.ts < mbSince) return;
             if (m.mid) {
               if (seenMid.has(m.mid)) return;
               seenMid.add(m.mid);
@@ -554,7 +559,7 @@
     // в «окно» (ключ, меняющийся каждые 8 секунд) и читают текущее и прошлое окно.
     // Правило пары то же, что и в MQTT: комнату создаёт тот, у кого id меньше.
     const TDBQ_MS = 8000;
-    const TDBQ_POLL_MS = 2000;
+    const TDBQ_POLL_MS = 900;
     let mbqOut = [];
     let mbqSeq = Date.now();
     let mbqTimer = null;
@@ -592,8 +597,13 @@
       if (mbqClosed || !mbqOut.length) return;
       mbqWrites++;
       const body = JSON.stringify(mbqOut);
+      // Главный канал подбора: у каждого своя ячейка в общем узле q.
+      fbWrite('q/' + myId, body);
       const now = mbqBucket();
-      const list = windows === 2 ? [now, now - 1] : [now];
+      // Пишем и в соседние корзины: у второго игрока часы могут отличаться на
+      // десяток секунд, и он ищет нас «не в той» корзине. Так его старые сборки
+      // тоже нас видят.
+      const list = windows === 2 ? [now - 1, now, now + 1] : [now - 1, now, now + 1];
       list.forEach((bk) => {
         try {
           fetchT(TDB_HTTP + '/update', {
@@ -609,35 +619,54 @@
 
     function mbqCycle() {
       if (mbqClosed) return;
-      const bks = [mbqBucket(), mbqBucket() - 1];
-      const reads = bks.map((bk) => {
-        try {
-          fbRead(mbqKey(bk), (txt) => {
-            let arr2;
-            try { arr2 = JSON.parse(txt); } catch (e) { return; }
-            if (Array.isArray(arr2)) arr2.forEach(mbqHandle);
-          });
-          return fetchT(TDB_HTTP + '/' + encodeURIComponent(mbqKey(bk)), { cache: 'no-store' }, 5000)
-            .then((r) => (r.ok ? r.text() : ''))
-            .catch(() => '');
-        } catch (e) { return Promise.resolve(''); }
+      // узел q: ключ — id игрока, значение — его последние сообщения
+      fbRead('q', (txt) => {
+        let node;
+        try { node = JSON.parse(txt); } catch (e) { return; }
+        if (!node) return;
+        if (Array.isArray(node)) { node.forEach(mbqHandle); return; }
+        Object.keys(node).forEach((k) => {
+          if (k === myId) return;
+          let v = node[k];
+          if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return; } }
+          if (Array.isArray(v)) v.forEach(mbqHandle);
+          else if (v && typeof v === 'object') mbqHandle(v);
+        });
       });
-      Promise.all(reads).then((texts) => {
-        if (mbqClosed) return;
-        mbqReads++;
-        texts.forEach((txt) => {
-          if (!txt) return;
+      // Старый канал (textdb) читаем отдельно и не ждём: он частенько висит по
+      // несколько секунд, и раньше из-за этого цикл поиска растягивался — подбор
+      // «находился» только через полминуты.
+      const b0 = mbqBucket();
+      [b0 - 2, b0 - 1, b0, b0 + 1].forEach((bk) => {
+        // через резерв (Firebase) — быстро, ~1 запрос на корзину
+        fbRead(mbqKey(bk), (txt) => {
+          if (!txt || mbqClosed) return;
           let arr;
           try { arr = JSON.parse(txt); } catch (e) { return; }
-          if (!Array.isArray(arr)) return;
-          arr.forEach(mbqHandle);
+          if (typeof arr === 'string') { try { arr = JSON.parse(arr); } catch (e) { return; } }
+          if (Array.isArray(arr)) arr.forEach(mbqHandle);
         });
-        if (mbqClosed) return;
-        if (!roomId) mbqAdd({ t: 'hello', name: myName });
-        mbqPost();
-        const delay = Date.now() - mbqStartAt > 180000 ? 5000 : TDBQ_POLL_MS;
-        mbqTimer = setTimeout(mbqCycle, delay);
       });
+      // старый textdb — по одной корзине за цикл, чтобы не тормозить поиск
+      [b0].forEach((bk) => {
+        try {
+          fetchT(TDB_HTTP + '/' + encodeURIComponent(mbqKey(bk)) + '?r=' + Date.now().toString(36), { cache: 'no-store' }, 1500)
+            .then((r) => (r.ok ? r.text() : ''))
+            .then((txt) => {
+              if (!txt || mbqClosed) return;
+              let arr;
+              try { arr = JSON.parse(txt); } catch (e) { return; }
+              if (Array.isArray(arr)) arr.forEach(mbqHandle);
+            })
+            .catch(() => {});
+        } catch (e) {}
+      });
+      if (mbqClosed) return;
+      mbqReads++;
+      if (!roomId) mbqAdd({ t: 'hello', name: myName });
+      mbqPost();
+      const delay = Date.now() - mbqStartAt > 180000 ? 5000 : TDBQ_POLL_MS;
+      mbqTimer = setTimeout(mbqCycle, delay);
     }
 
     function mbqHandle(m) {
@@ -646,12 +675,11 @@
         if (mbqSeen.has(m.mid)) return;
         mbqSeen.add(m.mid);
       }
-      if (m.ts && Date.now() - m.ts > 60000) return;
+      if (m.ts && Date.now() - m.ts > 15000) return;   // запас на расхождение часов
       if (m.t === 'hello') {
-        if (searching && !invited && !roomId && Date.now() - searchStart > PAIR_DELAY && myId < m.id) {
-          hostRoom({ id: m.id, name: m.name || 'Игрок' });
-        }
+        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
+        // старые сборки всё ещё зовут приглашением — не отказываем
         joinRoom(m.room, m.id, m.name || 'Игрок');
       }
     }
@@ -667,6 +695,68 @@
 
     /* ---------------- прямое P2P-соединение (WebRTC) ---------------- */
     let pc = null, dc = null, p2pReady = false;
+    let lastP2PAt = 0;
+    let lastStateReq = 0;
+    let roomWatch = null;
+    let autoSearch = false;   // поиск запущен игроком, а не сторожем
+
+    // Соседние окна этой же игры в этом браузере. Забытая вкладка продолжает искать
+    // и «подхватывает» игрока вместо настоящего соперника: имя то же, матч не идёт.
+    const tabs = new Map();
+    const tabCh = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('tetris-duel-tabs') : null;
+    if (tabCh) {
+      tabCh.onmessage = (e) => { if (e && e.data && e.data.id && e.data.id !== myId) tabs.set(e.data.id, Date.now()); };
+      setInterval(() => {
+        try { tabCh.postMessage({ id: myId, ts: Date.now() }); } catch (e) {}
+        const now = Date.now();
+        tabs.forEach((t, k) => { if (now - t > 6000) tabs.delete(k); });
+      }, 2000);
+    }
+    let announceTimer = null;
+
+    // Пока матч не начался, напоминаем о себе в комнате каждые 1.5 с: первый пакет
+    // легко теряется (разные брокеры, мобильная сеть), и тогда соперник «мелькал»
+    // и снова уходил в поиск.
+    function startAnnounce() {
+      if (announceTimer) clearInterval(announceTimer);
+      const t0 = Date.now();
+      announceTimer = setInterval(() => {
+        if (inMatch || ended || !roomId || Date.now() - t0 > 25000) {
+          clearInterval(announceTimer); announceTimer = null;
+          if (!inMatch) unsubscribeTopic(QUEUE);
+          return;
+        }
+        publishCtrl({ t: isHost ? 'host-open' : 'join', name: myName });
+        // и в общую очередь: тот, кто ещё ищет, должен нас увидеть и прийти в ту же
+        // комнату (имя комнаты считается из двух id, поэтому совпадёт)
+        publish({ t: 'hello', name: myName, room: roomId }, QUEUE, 0);
+        subscribeTopic(QUEUE, 0);
+        // и в узел резерва: у части сетей MQTT ходит только в одну сторону, а этот
+        // канал читают все
+        try {
+          fbWrite('q/' + myId, JSON.stringify([{
+            id: myId, mid: rid(8), ts: Date.now(), seq: Date.now() % 100000,
+            t: 'hello', name: myName, room: roomId, wait: 1, ver: MY_VER,
+          }]));
+        } catch (e) {}
+      }, 1500);
+    }
+
+    // Комната из поиска должна «ожить» за считанные секунды. Если соперник так и не
+    // появился (например, нас занесло старым приглашением в мёртвую комнату) —
+    // забываем её и продолжаем искать, а не висим до перезагрузки страницы.
+    function watchAutoRoom(seconds) {
+      if (roomWatch) clearTimeout(roomWatch);
+      roomWatch = setTimeout(() => {
+        roomWatch = null;
+        if (inMatch || ended || !roomId) return;
+        const again = autoSearch;
+        resetRoom();
+        if (again) startSearch(myName);   // после «отмены» сами не начинаем
+      }, seconds * 1000);
+    }
+    let stateSends = 0;
+    let oppSends = -1;
     let p2pRetry = null;
     let p2pAttempts = 0;
 
@@ -712,7 +802,7 @@
           seenMid.add(m.mid);
           if (seenMid.size > 600) seenMid.clear();
         }
-        if (m && m.t === 'state') lastStateVia = 'p2p';
+        if (m && m.t === 'state') { lastStateVia = 'p2p'; lastP2PAt = Date.now(); }
         net.stats.recv++;
         net.stats.lastRecvAt = Date.now();
         onRoomMessage(m);
@@ -867,6 +957,11 @@
         mailReads: mbReads,
         mailAge: mbLastPeerStateAt ? Date.now() - mbLastPeerStateAt : -1,
         signal: mbSlot ? 'textdb+mqtt' : 'mqtt',
+        recoveries,
+        oppVer,
+        stateSends,
+        oppSends,
+        tabsOther: tabs.size,
       };
     }
     net.getStats = stats;
@@ -874,8 +969,14 @@
     // Один и тот же конверт (id + mid + ts) уходит во все каналы: во все брокеры,
     // в P2P и в резервный канал. Иначе на каждый канал получался свой mid, дубли
     // не отсекались, и на один оффер гость отвечал несколько раз — P2P ломался.
+    const MY_VER = (function () {
+      try { return (document.querySelector('[data-ver]') || {}).getAttribute ? (document.querySelector('[data-ver]').getAttribute('data-ver') || '?') : '?'; }
+      catch (e) { return '?'; }
+    })();
+    let oppVer = '';
+
     function envelope(obj) {
-      return Object.assign({}, obj, { id: myId, mid: rid(8), ts: Date.now() });
+      return Object.assign({}, obj, { id: myId, mid: rid(8), ts: Date.now(), ver: MY_VER });
     }
     function payloadFor(obj) {
       return JSON.stringify(envelope(obj));
@@ -910,7 +1011,12 @@
     /* ---------------- очередь / поиск ---------------- */
     function startSearch(name) {
       myName = name || myName;
+      // После матча в модуле остаются старая комната и флаг приглашения. Из-за них
+      // условие «!invited && !roomId» не давало ни создать комнату, ни войти —
+      // поиск молча висел, помогала только перезагрузка страницы.
+      if (roomId || inMatch || ended) resetRoom();
       searching = true;
+      autoSearch = true;
       invited = false;
       searchStart = Date.now();
       subscribeTopic(QUEUE, 0);
@@ -941,15 +1047,40 @@
       if (!m || !m.id || m.id === myId) return;
       if (m.t === 'hello') {
         recentHellos.set(m.id, Date.now());
-        if (searching && !invited && !roomId && Date.now() - searchStart > PAIR_DELAY && myId < m.id) {
-          hostRoom({ id: m.id, name: m.name || 'Игрок' });
-        }
+        if (Date.now() - searchStart > 300) enterPairedRoom({ id: m.id, name: m.name });
       } else if (m.t === 'invite' && m.to === myId && searching && !roomId) {
         joinRoom(m.room, m.id, m.name || 'Игрок');
       }
     }
 
     /* ---------------- комнаты ---------------- */
+    // Подбор без переписки: оба игрока видят hello друг друга и независимо
+    // приходят в ОДНУ И ТУ ЖЕ комнату — её имя считается из двух id. Раньше один
+    // слал приглашение, второй его ждал; если приглашение не доходило (брокеры у
+    // игроков разные), поиск висел. Теперь ждать нечего.
+    function pairedRoom(idA, idB) {
+      const a = String(idA), b = String(idB);
+      return 'rm' + (a < b ? a + b : b + a).slice(0, 24);
+    }
+
+    function enterPairedRoom(peer) {
+      if (!peer || !peer.id || peer.id === myId) return;
+      if (!searching || roomId || inMatch || ended) return;
+      const room = pairedRoom(myId, peer.id);
+      const host = myId < String(peer.id);
+      stopSearch();
+      invited = true;
+      roomId = room;
+      isHost = host;
+      oppId = peer.id;
+      oppName = peer.name || 'Игрок';
+      subscribeTopic(roomTopic(roomId), 1);
+      mbqStop();
+      mbStart(roomId);
+      publishCtrl({ t: host ? 'host-open' : 'join', name: myName });
+      startAnnounce();
+      watchAutoRoom(20);
+    }
     function hostRoom(other) {
       invited = true;
       roomId = 'rm' + rid(12);
@@ -957,10 +1088,11 @@
       oppId = other.id;
       oppName = other.name;
       subscribeTopic(roomTopic(roomId), 1);
-      unsubscribeTopic(QUEUE);
       mbStart(roomId);
       publish({ t: 'invite', to: other.id, name: myName, room: roomId }, QUEUE, 0);
       mbqAnnounce(roomId, other.id);
+      startAnnounce();
+      watchAutoRoom(20);
       publishCtrl({ t: 'join', name: myName });
       stopSearch();
     }
@@ -972,10 +1104,11 @@
       oppId = hostId;
       oppName = hostName;
       subscribeTopic(roomTopic(roomId), 1);
-      unsubscribeTopic(QUEUE);
       mbqStop();
       mbStart(roomId);
       publishCtrl({ t: 'join', name: myName });
+      startAnnounce();
+      watchAutoRoom(20);
     }
 
     function hostCodeRoom(code, name) {
@@ -1018,6 +1151,7 @@
     function onRoomMessage(m) {
       if (!m || m.id === myId) return;
       lastSeen = Date.now();
+      if (m.ver && m.ver !== oppVer) oppVer = m.ver;
 
       if (m.t === 'rtc-offer') {
         onRtcOffer(m);
@@ -1029,14 +1163,21 @@
       }
 
       if (m.t === 'join' || m.t === 'host-open') {
+        if (roomWatch) { clearTimeout(roomWatch); roomWatch = null; }
         if (oppId !== m.id) { oppId = m.id; oppName = m.name || oppName; }
         if (!inMatch && !ended) {
           fire('matchFound', { roomId, opponentName: oppName, opponentId: oppId, yourName: myName, duration: NO_TIME_LIMIT, seed: matchSeed });
-          if (isHost) scheduleStart(400);
+          if (isHost) scheduleStart(400); else watchStart();
         }
       } else if (m.t === 'start') {
         if (m.name) oppName = m.name;
-        applyStart(m.at, m.duration || NO_TIME_LIMIT, m.seed);
+        const at = typeof m.d === 'number' ? Date.now() + m.d : (m.at || Date.now() + 1600);
+        applyStart(at, m.duration || NO_TIME_LIMIT, m.seed);
+      } else if (m.t === 'startReq') {
+        // гость не получил «начали» — повторяем (или начинаем, если хост ещё не начал)
+        if (!isHost) return;
+        if (inMatch && !ended) publishCtrl({ t: 'start', d: 300, duration: NO_TIME_LIMIT, seed: matchSeed, name: myName, re: 1 });
+        else if (!pendingStart) scheduleStart(300);
       } else if (m.t === 'state') {
         if (!inMatch || ended) return;
         lastOppStateAt = Date.now();
@@ -1052,7 +1193,10 @@
         silenceWarned = false;
         fire('connect', {});
       } else if (m.t === 'hb') {
-        /* просто признак жизни */
+        if (typeof m.st === 'number') oppSends = m.st;
+      } else if (m.t === 'stateReq') {
+        // соперник нас не видит — отдаём свежее состояние немедленно
+        if (lastStateEnv) { publish(lastStateEnv, roomTopic(roomId), 0); mbRelayState(lastStateEnv, true); }
       } else if (m.t === 'topout' || m.t === 'dead') {
         oppDead = true;
         fire('opponentDead', {});
@@ -1063,6 +1207,8 @@
         rematchVotes.add(m.id);
         fire('rematchVote', {});
         if (rematchVotes.has(myId) && rematchVotes.size >= 2) maybeStartRematch();
+      } else if (m.t === 'surrender') {
+        if (inMatch && !ended) endMatch(myId, 'surrender');   // соперник сдался — наша победа
       } else if (m.t === 'bye') {
         if (inMatch && !ended) endMatch(myId, 'leave');
         else if (!inMatch) resetRoom();
@@ -1080,20 +1226,48 @@
       return h >>> 0;
     }
 
+    // Шлём не «начать в 12:00:01.6», а «начать через 1.6 с»: часы на телефоне
+    // и компьютере могут расходиться на минуты, из-за этого матч «зависал».
+    function sendStart(seed, d) {
+      publishCtrl({ t: 'start', d, duration: NO_TIME_LIMIT, seed, name: myName });
+      clearInterval(startRetry);
+      let tries = 0;
+      startRetry = setInterval(() => {
+        tries++;
+        if (tries > 5 || !inMatch || ended) { clearInterval(startRetry); startRetry = null; return; }
+        publishCtrl({ t: 'start', d: 0, duration: NO_TIME_LIMIT, seed, name: myName, re: 1 });
+      }, 1300);
+    }
+
     function scheduleStart(delay) {
       if (pendingStart) clearTimeout(pendingStart);
       pendingStart = setTimeout(() => {
         pendingStart = null;
         if (inMatch && !ended) return;
-        const at = Date.now() + 1600;
+        const d = 1600;
         const seed = (Math.random() * 2147483647) | 0;
-        publishCtrl({ t: 'start', at, duration: NO_TIME_LIMIT, seed, name: myName });
-        applyStart(at, NO_TIME_LIMIT, seed);
+        sendStart(seed, d);
+        applyStart(Date.now() + d, NO_TIME_LIMIT, seed);
       }, delay);
+    }
+
+    // гость: если за 5 секунд старт так и не пришёл — просим хост повторить
+    function watchStart() {
+      if (isHost) return;
+      clearInterval(startWatch);
+      const t0 = Date.now();
+      startWatch = setInterval(() => {
+        if (inMatch || !roomId) { clearInterval(startWatch); startWatch = null; return; }
+        const age = Date.now() - t0;
+        if (age > 20000) { clearInterval(startWatch); startWatch = null; return; }
+        if (age > 5000) publishCtrl({ t: 'startReq', name: myName });
+      }, 2000);
     }
 
     function applyStart(at, duration, seed) {
       if (inMatch && !ended) return;
+      if (startWatch) { clearInterval(startWatch); startWatch = null; }
+      if (announceTimer) { clearInterval(announceTimer); announceTimer = null; }
       stopSearch();
       mbqStop();
       ended = false;
@@ -1107,17 +1281,21 @@
       meDead = false;
       oppDead = false;
       finishing = false;
+      unsubscribeTopic(QUEUE);
       matchSeed = seedFor(at, seed);
       matchEnd = at + duration;
       lastSeen = Date.now();
       lastOppStateAt = 0;
+      lastP2PAt = 0;
       lastStateVia = '';
       p2pSuspect = false;
+      lastRecover = 0;
+      recoveries = 0;
       lastStateEnv = null;
       matchStartedAt = Date.now() + 1600; // матч начинается после обратного отсчёта
 
       clearInterval(hbTimer);
-      hbTimer = setInterval(() => { if (inMatch && !ended && !p2pReady) publishCtrl({ t: 'hb' }); }, HB_MS);
+      hbTimer = setInterval(() => { if (inMatch && !ended) publishCtrl({ t: 'hb', st: stateSends }); }, HB_MS);
       clearInterval(silenceTimer);
       silenceTimer = setInterval(checkSilence, 2000);
       clearInterval(stallTimer);
@@ -1138,16 +1316,49 @@
       }, wait);
     }
 
+    // Связь может «поехать» на одной стороне: брокеры отвалились, поток резерва
+    // закрылся, прямой канал умер. Раньше игрок просто видел «соперник не отвечает»
+    // до конца матча — теперь пробуем поднять каналы заново.
+    let recoveries = 0;
+    let lastRecover = 0;
+
+    function recoverLink() {
+      const now = Date.now();
+      if (now - lastRecover < 8000) return;
+      lastRecover = now;
+      recoveries++;
+      // брокеры: поднять упавшие сессии и обновить подписку на комнату
+      conns.forEach((c) => { try { if (!c.connected && c.client) c.client.reconnect(); } catch (e) {} });
+      if (roomId) subscribeTopic(roomTopic(roomId), 1);
+      // резерв: переоткрыть поток событий и опрос
+      if (roomId && mbSlot) { try { fbCloseStream(); fbOpenStream(mbPeerSlot); } catch (e) {} }
+      // прямой канал
+      if (inMatch && isHost && !p2pReady) { try { setupP2P(true); } catch (e) {} }
+    }
+
     function checkSilence() {
       if (!inMatch || ended) return;
       const silent = Date.now() - lastSeen;
       if (oppAway && silent < AWAY_SILENCE_MS) return;
-      if (silent > SILENCE_MS) {
-        endMatch(myId, 'disconnect');
-      } else if (silent > SILENCE_WARN_MS && !silenceWarned) {
-        silenceWarned = true;
-        fire('warn', { text: 'Соперник не отвечает — проверь его соединение. Матч пока продолжается.' });
+      if (inMatch && Date.now() - (lastOppStateAt || matchStartedAt) > 5000 &&
+          Date.now() - lastStateReq > 3000) {
+        lastStateReq = Date.now();
+        publishCtrl({ t: 'stateReq' });
       }
+      if (silent > SILENCE_WARN_MS) {
+        if (!silenceWarned) {
+          silenceWarned = true;
+          const vnum = (v) => String(v || '').replace(/[^0-9.]/g, '').split('.').reduce((a, x) => a * 1000 + (parseInt(x, 10) || 0), 0);
+          const stale = !oppVer || vnum(oppVer) < vnum(MY_VER);
+          fire('warn', {
+            text: stale
+              ? 'Соперник играет на другой версии — обновите страницу на его устройстве.'
+              : 'Нет данных от соперника — восстанавливаем связь. Матч продолжается.',
+          });
+        }
+        recoverLink();
+      }
+      if (silent > SILENCE_MS) endMatch(myId, 'disconnect');
     }
 
     function finishByTime() {
@@ -1237,6 +1448,13 @@
       oppDead = false;
       finishing = false;
       hopState = 0;
+      if (roomWatch) { clearTimeout(roomWatch); roomWatch = null; }
+      if (announceTimer) { clearInterval(announceTimer); announceTimer = null; }
+      if (startRetry) { clearInterval(startRetry); startRetry = null; }
+      if (startWatch) { clearInterval(startWatch); startWatch = null; }
+      pendingStart = null;
+      silenceWarned = false;
+      lastStateReq = 0;
     }
     let hopState = 0;
 
@@ -1247,6 +1465,7 @@
           startSearch(data.name);
           break;
         case 'cancelQueue':
+          autoSearch = false;
           stopSearch();
           if (!inMatch) resetRoom();
           break;
@@ -1259,22 +1478,31 @@
           joinCodeRoom(data.code, data.name);
           break;
         case 'gameState': {
-          if (ended) return;
+          // Игра идёт, а модуль считает матч завершённым — значит «начали» до нас
+          // не дошло. Без этого мы молчали бы весь матч: соперник не видел ничего.
+          if (ended && roomId) {
+            ended = false; inMatch = true; lastSeen = Date.now();
+            silenceWarned = false; lastStateReq = 0;
+            if (!matchStartedAt || matchStartedAt > Date.now()) matchStartedAt = Date.now();
+          }
+          if (ended || !roomId) return;
           scores.mine = typeof data.score === 'number' ? data.score : scores.mine;
           lines.mine = typeof data.lines === 'number' ? data.lines : lines.mine;
           const now = Date.now();
           if (now - lastStateSent < STATE_MS) return;
           lastStateSent = now;
+          stateSends++;
           const env = envelope({ t: 'state', board: data.board, piece: data.piece, next: data.next, score: data.score, lines: data.lines, level: data.level, burn: data.burn, trt: data.trt, dead: data.dead });
           lastStateEnv = env;
           checkStall();
+          // Прямой канал — только добавка, а не единственный путь. Бывает, что у одного
+          // игрока P2P «открыт», а у другого канала нет: тогда тот, у кого открыт, слал
+          // всё только в P2P и соперник не получал НИЧЕГО. Поэтому дублируем всегда.
           if (p2pReady && dc && dc.readyState === 'open') {
-            try { dc.send(JSON.stringify(env)); } catch (e) { publish(env, roomTopic(roomId), 0); }
+            try { dc.send(JSON.stringify(env)); } catch (e) {}
           }
-          if (!p2pReady || p2pSuspect) {
-            publish(env, roomTopic(roomId), 0);
-            mbRelayState(env);
-          }
+          publish(env, roomTopic(roomId), 0);
+          mbRelayState(env);
           break;
         }
         case 'topOut':
@@ -1289,7 +1517,15 @@
           if (rematchVotes.size >= 2) maybeStartRematch();
           else if (!isHost) setTimeout(() => { if (rematchVotes.size >= 2) maybeStartRematch(); }, 1500);
           break;
+        case 'surrender':
+          // сдался: соперник получает победу, у нас — поражение
+          if (inMatch && !ended) {
+            publishCtrl({ t: 'surrender' });
+            endMatch(oppId, 'surrender');
+          }
+          break;
         case 'leaveRoom':
+          autoSearch = false;
           if (roomId) publishCtrl({ t: 'bye' });
           resetRoom();
           break;

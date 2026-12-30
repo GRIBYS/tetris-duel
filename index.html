@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Тетрис Дуэль — играть в тетрис 1 на 1 онлайн бесплатно</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg?v2.9.6">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v3.0.0">
 <meta name="description" content="Тетрис Дуэль — классический тетрис 1 на 1 онлайн. Играть бесплатно без установки: два стакана, одинаковые фигуры, очки за сожжённые линии, таблица рекордов. Работает на телефоне и компьютере.">
 <meta name="keywords" content="тетрис, тетрис онлайн, играть в тетрис, тетрис 1 на 1, тетрис дуэль, классический тетрис, tetris online, tetris duel, тетрис на двоих, играть онлайн бесплатно">
 <meta name="robots" content="index, follow">
@@ -429,6 +429,7 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
   <section id="screen-game" class="screen">
     <div class="hud-top">
       <button id="leaveBtn" class="btn-tiny">ВЫЙТИ</button>
+      <button id="surrenderBtn" class="btn-tiny" hidden>СДАТЬСЯ</button>
       
       <button id="soundBtn" class="btn-tiny">ЗВУК: ВКЛ</button>
     </div>
@@ -541,9 +542,9 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
 </main>
 
-<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v2.9.6" title="">·</span></footer>
+<footer class="footer"><span id="appVersion" class="ver-click" data-ver="v3.0.0" title="">·</span></footer>
 
-<script src="config.js?v2.9.6"></script>
+<script src="config.js?v3.0.0"></script>
 <script>
 /* ================= Аккаунты и таблица лидеров =================
    Два режима:
@@ -729,19 +730,47 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
     return '';
   }
 
-  async function secureWrite(path, value) {
-    if (!session || !session.token) return false;
+  // Токен живёт час. Раньше после перезагрузки (пароль в памяти терялся) запись
+  // в таблицу лидеров молча переставала работать. Теперь обновляем токен по
+  // refresh-токену — он лежит в localStorage и пароля не требует.
+  async function refreshToken() {
+    if (!session || !session.refresh) return null;
     try {
-      await fbPut(path, value, session.token);
+      const r = await withTimeout(fetch('https://securetoken.googleapis.com/v1/token?key=' + encodeURIComponent(AUTH_KEY), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(session.refresh),
+        cache: 'no-store',
+      }), 12000);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.id_token) return null;
+      saveSession(Object.assign({}, session, {
+        token: d.id_token,
+        refresh: d.refresh_token || session.refresh,
+        uid: d.user_id || session.uid,
+      }));
+      return d.id_token;
+    } catch (e) { return null; }
+  }
+
+  async function secureWrite(path, value) {
+    if (!session) return false;
+    let tok = session.token;
+    if (!tok) tok = await refreshToken();
+    if (!tok) return false;
+    try {
+      await fbPut(path, value, tok);
       return true;
     } catch (e) {
-      // токен истёк — пробуем войти заново тем же паролем (он только в памяти)
+      const fresh = await refreshToken();
+      if (fresh) { try { await fbPut(path, value, fresh); return true; } catch (e1) {} }
+      // последний шанс: войти заново тем же паролем (он только в памяти)
       if (!memPass || !session.uid) return false;
       try {
         const d = await authPost('signInWithPassword', {
           email: emailFor(session.login), password: memPass, returnSecureToken: true,
         });
-        saveSession(Object.assign({}, session, { token: d.idToken, uid: d.localId }));
+        saveSession(Object.assign({}, session, { token: d.idToken, refresh: d.refreshToken || session.refresh, uid: d.localId }));
         await fbPut(path, value, d.idToken);
         return true;
       } catch (e2) { return false; }
@@ -773,7 +802,7 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
     await fbPut(NS2 + '/board/' + uid, { name: login, best: 0, at }, d.idToken).catch(() => {});
 
     memPass = pass;
-    saveSession({ login, uid, key, best: 0, token: d.idToken });
+    saveSession({ login, uid, key, best: 0, token: d.idToken, refresh: d.refreshToken });
     return session;
   }
 
@@ -806,7 +835,7 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
     await fbPut(NS2 + '/board/' + uid, { name: old.login || login, best, at }, d.idToken).catch(() => {});
 
     memPass = pass;
-    saveSession({ login: old.login || login, uid, key, best, token: d.idToken });
+    saveSession({ login: old.login || login, uid, key, best, token: d.idToken, refresh: d.refreshToken });
     return session;
   }
 
@@ -842,6 +871,7 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
       key: dbKey(login),
       best,
       token: d.idToken,
+      refresh: d.refreshToken,
     });
     // рекорд был набран до переезда — записываем его в защищённую запись
     if (best > prevBest) {
@@ -945,10 +975,10 @@ input[type="text"]:focus, input[type="password"]:focus { border-color: var(--you
 
       if (secure()) {
         saveSession(Object.assign({}, session, { best }));
-        if (best > prev) {
-          await secureWrite(NS2 + '/board/' + session.uid, { name: session.login, best, at: Date.now() });
-          await secureWrite(NS2 + '/users/' + session.uid + '/best', best);
-        }
+        // строку в таблице обновляем при каждом матче, а не только при рекорде:
+        // иначе новый игрок в таблицу вообще не попадал
+        await secureWrite(NS2 + '/board/' + session.uid, { name: session.login, best, at: Date.now() });
+        if (best > prev) await secureWrite(NS2 + '/users/' + session.uid + '/best', best);
         return best;
       }
 
@@ -1060,7 +1090,7 @@ safe-buffer/index.js:
 (() => {
   'use strict';
   // метка версии: по ней app.js проверяет, что все файлы сайта одной сборки
-  window.__netBuild = 'v2.9.6';
+  window.__netBuild = 'v3.0.0';
   if (typeof mqtt === 'undefined') {
     console.warn('mqtt.js не загружен — P2P-режим недоступен');
     return;
@@ -2247,6 +2277,8 @@ safe-buffer/index.js:
         rematchVotes.add(m.id);
         fire('rematchVote', {});
         if (rematchVotes.has(myId) && rematchVotes.size >= 2) maybeStartRematch();
+      } else if (m.t === 'surrender') {
+        if (inMatch && !ended) endMatch(myId, 'surrender');   // соперник сдался — наша победа
       } else if (m.t === 'bye') {
         if (inMatch && !ended) endMatch(myId, 'leave');
         else if (!inMatch) resetRoom();
@@ -2555,6 +2587,13 @@ safe-buffer/index.js:
           if (rematchVotes.size >= 2) maybeStartRematch();
           else if (!isHost) setTimeout(() => { if (rematchVotes.size >= 2) maybeStartRematch(); }, 1500);
           break;
+        case 'surrender':
+          // сдался: соперник получает победу, у нас — поражение
+          if (inMatch && !ended) {
+            publishCtrl({ t: 'surrender' });
+            endMatch(oppId, 'surrender');
+          }
+          break;
         case 'leaveRoom':
           autoSearch = false;
           if (roomId) publishCtrl({ t: 'bye' });
@@ -2599,7 +2638,7 @@ window.addEventListener('unhandledrejection', (e) => {
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.9.6';
+  window.__appBuild = 'v3.0.0';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -3185,7 +3224,7 @@ window.addEventListener('unhandledrejection', (e) => {
     oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppBurn: $('oppBurn'),
     myTrt: $('myTrt'), oppTrt: $('oppTrt'),
     youPanel: document.querySelector('.panel-you'), oppPanel: document.querySelector('.panel-opp'),
-    leaveBtn: $('leaveBtn'), matchStatus: $('matchStatus'),
+    leaveBtn: $('leaveBtn'), surrenderBtn: $('surrenderBtn'), matchStatus: $('matchStatus'),
     // result
     resultTitle: $('resultTitle'), resultReason: $('resultReason'),
     resYouName: $('resYouName'), resOppName: $('resOppName'),
@@ -3261,9 +3300,15 @@ window.addEventListener('unhandledrejection', (e) => {
     el.classList.toggle('on', !!text);
   }
 
+  function syncSurrenderVisible() {
+    if (!els.surrenderBtn) return;
+    els.surrenderBtn.hidden = !(state.mode === 'online' && state.running);
+  }
+
   function showScreen(name) {
     Object.values(els.screens).forEach(s => s.classList.remove('active'));
     els.screens[name].classList.add('active');
+    try { syncSurrenderVisible(); } catch (e) {}
   }
 
   function safeName() {
@@ -3604,6 +3649,7 @@ window.addEventListener('unhandledrejection', (e) => {
     state.rafId = requestAnimationFrame(loop);
     startNetPump();
     Sound.init();
+    try { syncSurrenderVisible(); } catch (e) {}
   }
 
   function stopLoop() {
@@ -3685,6 +3731,7 @@ window.addEventListener('unhandledrejection', (e) => {
       score: 'ОБА СТАКАНА ЗАКРЫТЫ · СРАВНИВАЕМ ОЧКИ',
       topout: 'Стакан переполнен.',
       leave: 'Соперник покинул матч.',
+      surrender: 'ВЫ СДАЛИСЬ',
       disconnect: 'Соперник отключился.',
       bot: 'Матч завершён.',
     };
@@ -4031,7 +4078,15 @@ window.addEventListener('unhandledrejection', (e) => {
     startMatch({ mode: 'bot', duration: MATCH_DURATION_DEFAULT, oppName: 'Бот-Тетрис', myName: name });
   });
 
+  if (els.surrenderBtn) els.surrenderBtn.addEventListener('click', () => {
+    if (state.mode !== 'online' || !state.running) return;
+    // сдаёмся: матч проигран, соперник получает победу и не выкидывается из игры
+    socket.emit('surrender');
+  });
+
   els.leaveBtn.addEventListener('click', () => {
+    // выход из идущего матча = автоматическое поражение
+    if (state.mode === 'online' && state.running) Stats.addLoss();
     if (state.mode === 'online') {
       socket.emit('leaveRoom');
       state.roomId = null;
@@ -4403,9 +4458,16 @@ window.addEventListener('unhandledrejection', (e) => {
     if (els.authLoggedOut) els.authLoggedOut.hidden = on;
     if (els.authLoggedIn) els.authLoggedIn.hidden = !on;
     if (on) {
+      const nick = String(user.login || '').slice(0, 20);
       if (els.authName) els.authName.textContent = user.login;
       if (els.authBest) els.authBest.textContent = 'РЕКОРД ' + String(user.best || 0).padStart(6, '0');
-      if (els.nameInput && !els.nameInput.value.trim()) els.nameInput.value = user.login.slice(0, 12);
+      // ник = логин: меняется сразу при входе в другой аккаунт и не теряется
+      // после перезагрузки
+      if (nick) {
+        state.myName = nick;
+        if (els.nameInput) els.nameInput.value = nick;
+        try { localStorage.setItem('tetrisDuelName', nick); } catch (e) {}
+      }
     }
   }
 

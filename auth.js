@@ -1,19 +1,34 @@
 /* ================= Аккаунты и таблица лидеров =================
-   Хранилище — та же бесплатная Firebase Realtime Database, что и резервный
-   канал связи (своего сервера нет). Если база недоступна, всё работает
-   локально: аккаунты и рекорды лежат в localStorage этого браузера.
+   Два режима:
 
-   ВАЖНО про безопасность: правила базы открыты (.read/.write true), поэтому
-   это «домашняя» регистрация, а не банковская. Пароль не хранится в открытом
-   виде — только SHA-256 от соли и пароля, но подменить чужие записи теоретически
-   может любой, у кого есть ссылка на базу. */
+   1) ЗАЩИЩЁННЫЙ (secure) — включается, когда в config.js вставлен
+      Web API key проекта Firebase и в консоли Firebase включён вход
+      по e-mail/паролю. Пароль хранит сам Firebase (Google), в нашей
+      базе его нет вообще; каждый игрок может писать только в свою
+      запись, чужие прочитать нельзя. Правила базы — в FIREBASE-RULES.json.
+
+   2) ЛОКАЛЬНЫЙ (local) — если ключа нет. Работает как раньше: хеш
+      пароля (SHA-256 + соль) в базе и в localStorage этого браузера.
+      Нужен, чтобы сайт не ломался до настройки Firebase.
+
+   Интерфейс: init, user, onChange, register, login, logout,
+   submitScore, syncBest, top, mode.
+*/
 (() => {
   'use strict';
 
   const FB_DEFAULT = 'https://tetris-duel-10100-default-rtdb.europe-west1.firebasedatabase.app';
   const NS = '/tduel25';
+  const NS2 = '/tduel25/v2';
   const LS_USERS = 'tdUsers';
   const LS_SESSION = 'tdSession';
+
+  const CFG = window.TD_CONFIG || {};
+  const AUTH_KEY = String(CFG.authKey || '').trim();
+  const AUTH_HOST = 'https://identitytoolkit.googleapis.com/v1/accounts:';
+  const EMAIL_DOMAIN = '@tetrisduel.local';
+
+  const secure = () => !!AUTH_KEY;
 
   function base() {
     try {
@@ -40,20 +55,45 @@
     });
   }
 
-  function fbGet(path, ms = 6000) {
-    return withTimeout(fetch(base() + path + '.json', { cache: 'no-store' }), ms)
+  function fbUrl(path, token) {
+    return base() + path + '.json' + (token ? '?auth=' + encodeURIComponent(token) : '');
+  }
+
+  function fbGet(path, token, ms = 6000) {
+    return withTimeout(fetch(fbUrl(path, token), { cache: 'no-store' }), ms)
       .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
   }
 
-  function fbPut(path, value, ms = 8000) {
-    return withTimeout(fetch(base() + path + '.json?print=silent', {
+  function fbPut(path, value, token, ms = 8000) {
+    return withTimeout(fetch(fbUrl(path, token) + (token ? '&' : '?') + 'print=silent', {
       method: 'PUT',
       body: JSON.stringify(value),
       cache: 'no-store',
     }), ms).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return true; });
   }
 
-  /* -------- локальная копия -------- */
+  /* -------- Firebase Auth (REST) -------- */
+  function authPost(method, payload) {
+    return withTimeout(fetch(AUTH_HOST + method + '?key=' + encodeURIComponent(AUTH_KEY), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+    }), 12000).then(async (r) => {
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const raw = (data && data.error && data.error.message) || ('HTTP ' + r.status);
+        const err = new Error(raw);
+        err.code = String(raw).split(' : ')[0];
+        throw err;
+      }
+      return data;
+    });
+  }
+
+  const emailFor = (login) => dbKey(login) + EMAIL_DOMAIN;
+
+  /* -------- локальная копия (только для локального режима) -------- */
   function readLocal() {
     try { return JSON.parse(localStorage.getItem(LS_USERS)) || {}; } catch (e) { return {}; }
   }
@@ -61,7 +101,7 @@
     try { localStorage.setItem(LS_USERS, JSON.stringify(users)); } catch (e) {}
   }
 
-  /* -------- пароли -------- */
+  /* -------- пароли (локальный режим) -------- */
   function randomSalt() {
     const a = new Uint8Array(8);
     if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(a);
@@ -73,8 +113,6 @@
     return Array.from(new Uint8Array(buf)).map((v) => v.toString(16).padStart(2, '0')).join('');
   }
 
-  // SHA-256 через WebCrypto; если его нет (страница открыта не по https) —
-  // простой детерминированный хеш, чтобы вход всё равно работал.
   function hashPass(pass, salt) {
     const text = salt + '|' + pass;
     if (window.crypto && window.crypto.subtle) {
@@ -97,7 +135,8 @@
   }
 
   /* -------- сессия -------- */
-  let session = null;   // { login, best }
+  let session = null;   // { login, best, uid?, token?, key? }
+  let memPass = null;   // пароль держим только в памяти — для тихого продления токена
   const listeners = [];
 
   function notify() {
@@ -121,16 +160,216 @@
     notify();
   }
 
-  function normLogin(login) {
-    return String(login || '').trim();
-  }
+  function normLogin(login) { return String(login || '').trim(); }
 
   function checkCreds(login, pass) {
     if (login.length < 2) return 'Логин короче 2 символов';
     if (login.length > 16) return 'Логин длиннее 16 символов';
     if (!/^[0-9a-zA-Zа-яА-ЯёЁ_.-]+$/.test(login)) return 'В логине только буквы, цифры, _ . -';
-    if (String(pass).length < 4) return 'Пароль короче 4 символов';
+    const min = secure() ? 6 : 4;
+    if (String(pass).length < min) return 'Пароль короче ' + min + ' символов';
     return '';
+  }
+
+  /* -------- защищённый режим -------- */
+  function failText(e) {
+    if (e && (e.code === 'OPERATION_NOT_ALLOWED' || e.code === 'CONFIGURATION_NOT_FOUND')) {
+      return 'В Firebase не включён вход по e-mail/паролю — включите его в консоли';
+    }
+    if (e && e.code === 'WEAK_PASSWORD') return 'Пароль слишком простой (нужно от 6 символов)';
+    if (e && (e.code === 'INVALID_PASSWORD' || e.code === 'INVALID_LOGIN_CREDENTIALS')) return 'Неверный пароль';
+    if (e && e.code === 'TOO_MANY_ATTEMPTS_TRY_LATER') return 'Слишком много попыток, попробуйте позже';
+    return '';
+  }
+
+  // Токен живёт час. Раньше после перезагрузки (пароль в памяти терялся) запись
+  // в таблицу лидеров молча переставала работать. Теперь обновляем токен по
+  // refresh-токену — он лежит в localStorage и пароля не требует.
+  async function refreshToken() {
+    if (!session || !session.refresh) return null;
+    try {
+      const r = await withTimeout(fetch('https://securetoken.googleapis.com/v1/token?key=' + encodeURIComponent(AUTH_KEY), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(session.refresh),
+        cache: 'no-store',
+      }), 12000);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.id_token) return null;
+      saveSession(Object.assign({}, session, {
+        token: d.id_token,
+        refresh: d.refresh_token || session.refresh,
+        uid: d.user_id || session.uid,
+      }));
+      return d.id_token;
+    } catch (e) { return null; }
+  }
+
+  async function secureWrite(path, value) {
+    if (!session) return false;
+    let tok = session.token;
+    if (!tok) tok = await refreshToken();
+    if (!tok) return false;
+    try {
+      await fbPut(path, value, tok);
+      return true;
+    } catch (e) {
+      const fresh = await refreshToken();
+      if (fresh) { try { await fbPut(path, value, fresh); return true; } catch (e1) {} }
+      // последний шанс: войти заново тем же паролем (он только в памяти)
+      if (!memPass || !session.uid) return false;
+      try {
+        const d = await authPost('signInWithPassword', {
+          email: emailFor(session.login), password: memPass, returnSecureToken: true,
+        });
+        saveSession(Object.assign({}, session, { token: d.idToken, refresh: d.refreshToken || session.refresh, uid: d.localId }));
+        await fbPut(path, value, d.idToken);
+        return true;
+      } catch (e2) { return false; }
+    }
+  }
+
+  async function registerSecure(login, pass) {
+    const key = dbKey(login);
+    const taken = await fbGet(NS2 + '/logins/' + key).catch(() => null);
+    if (taken) throw new Error('Такой логин уже занят');
+
+    let d;
+    try {
+      d = await authPost('signUp', { email: emailFor(login), password: pass, returnSecureToken: true });
+    } catch (e) {
+      if (e.code === 'EMAIL_EXISTS') throw new Error('Такой логин уже занят');
+      const t = failText(e);
+      throw new Error(t || 'Не удалось создать аккаунт');
+    }
+    const uid = d.localId;
+    const at = Date.now();
+    await fbPut(NS2 + '/users/' + uid, { login, best: 0, at }, d.idToken).catch(() => {});
+    // логин закрепляем за uid: правило разрешает запись только если записи ещё нет
+    try {
+      await fbPut(NS2 + '/logins/' + key, uid, d.idToken);
+    } catch (e) {
+      throw new Error('Такой логин уже занят');
+    }
+    await fbPut(NS2 + '/board/' + uid, { name: login, best: 0, at }, d.idToken).catch(() => {});
+
+    memPass = pass;
+    saveSession({ login, uid, key, best: 0, token: d.idToken, refresh: d.refreshToken });
+    return session;
+  }
+
+  // старый аккаунт (хеш в базе) при первом входе переезжает на защищённый
+  async function migrateLegacy(login, pass) {
+    const key = dbKey(login);
+    let old = null;
+    try { old = await fbGet(NS + '/users/' + key); } catch (e) { old = null; }
+    if (!old) {
+      const local = readLocal();
+      old = local[key] || null;
+    }
+    if (!old) throw new Error('Аккаунт не найден');
+    const hash = await hashPass(pass, old.salt);
+    if (hash !== old.hash) throw new Error('Неверный пароль');
+
+    let d;
+    try {
+      d = await authPost('signUp', { email: emailFor(login), password: pass, returnSecureToken: true });
+    } catch (e) {
+      if (e.code === 'EMAIL_EXISTS') throw new Error('Логин занят — войдите ещё раз');
+      const t = failText(e);
+      throw new Error(t || 'Не удалось перенести аккаунт');
+    }
+    const uid = d.localId;
+    const best = Math.max(0, old.best | 0);
+    const at = Date.now();
+    await fbPut(NS2 + '/users/' + uid, { login: old.login || login, best, at }, d.idToken).catch(() => {});
+    await fbPut(NS2 + '/logins/' + key, uid, d.idToken).catch(() => {});
+    await fbPut(NS2 + '/board/' + uid, { name: old.login || login, best, at }, d.idToken).catch(() => {});
+
+    memPass = pass;
+    saveSession({ login: old.login || login, uid, key, best, token: d.idToken, refresh: d.refreshToken });
+    return session;
+  }
+
+  // старый рекорд из прежней таблицы: после переезда на защищённые аккаунты
+  // он лежит в /tduel25/board/<логин>, оттуда и подтягиваем
+  async function legacyBest(login) {
+    try {
+      const row = await fbGet(NS + '/board/' + dbKey(login));
+      return row && typeof row.best === 'number' ? Math.max(0, row.best | 0) : 0;
+    } catch (e) { return 0; }
+  }
+
+  async function loginSecure(login, pass) {
+    let d;
+    try {
+      d = await authPost('signInWithPassword', {
+        email: emailFor(login), password: pass, returnSecureToken: true,
+      });
+    } catch (e) {
+      if (e.code === 'EMAIL_NOT_FOUND') return migrateLegacy(login, pass);
+      const t = failText(e);
+      throw new Error(t || 'Не удалось войти');
+    }
+    const uid = d.localId;
+    const rec = await fbGet(NS2 + '/users/' + uid, d.idToken).catch(() => null);
+    const prevBest = (rec && rec.best) | 0;
+    const old = await legacyBest(login);
+    const best = Math.max(prevBest, old);
+    memPass = pass;
+    saveSession({
+      login: (rec && rec.login) || login,
+      uid,
+      key: dbKey(login),
+      best,
+      token: d.idToken,
+      refresh: d.refreshToken,
+    });
+    // рекорд был набран до переезда — записываем его в защищённую запись
+    if (best > prevBest) {
+      await secureWrite(NS2 + '/board/' + uid, { name: session.login, best, at: Date.now() });
+      await secureWrite(NS2 + '/users/' + uid + '/best', best);
+    }
+    return session;
+  }
+
+  /* -------- локальный режим (как раньше) -------- */
+  async function registerLocal(login, pass) {
+    const key = dbKey(login);
+    const salt = randomSalt();
+    const hash = await hashPass(pass, salt);
+    const record = { login, salt, hash, best: 0, at: Date.now() };
+
+    let remote = null;
+    try { remote = await fbGet(NS + '/users/' + key); } catch (e) { remote = undefined; }
+    if (remote) throw new Error('Такой логин уже занят');
+    if (remote === null) await fbPut(NS + '/users/' + key, record).catch(() => {});
+    const local = readLocal();
+    if (local[key]) throw new Error('Такой логин уже занят');
+    local[key] = record;
+    writeLocal(local);
+
+    memPass = pass;
+    saveSession({ login, key, best: 0 });
+    return session;
+  }
+
+  async function loginLocal(login, pass) {
+    const key = dbKey(login);
+    let record = null;
+    try { record = await fbGet(NS + '/users/' + key); } catch (e) { record = undefined; }
+    if (!record) record = readLocal()[key] || null;
+    if (!record) throw new Error('Аккаунт не найден');
+    const hash = await hashPass(pass, record.salt);
+    if (hash !== record.hash) throw new Error('Неверный пароль');
+
+    const local = readLocal();
+    local[key] = Object.assign({}, record);
+    writeLocal(local);
+
+    memPass = pass;
+    saveSession({ login: record.login || login, key, best: record.best || 0 });
+    return session;
   }
 
   /* -------- публичный интерфейс -------- */
@@ -138,10 +377,25 @@
     init() {
       loadSession();
       notify();
+      // после переезда на защищённые аккаунты старый рекорд мог остаться
+      // в прежней таблице — подтягиваем его при любом открытии страницы
+      if (session && secure()) {
+        (async () => {
+          const viaOld = await legacyBest(session.login);
+          if (viaOld > (session.best || 0)) {
+            saveSession(Object.assign({}, session, { best: viaOld }));
+            await secureWrite(NS2 + '/board/' + session.uid, { name: session.login, best: viaOld, at: Date.now() });
+            await secureWrite(NS2 + '/users/' + session.uid + '/best', viaOld);
+          }
+        })().catch(() => {});
+      }
       return session;
     },
 
     user() { return session; },
+
+    // режим работы аккаунтов — виден только в панели диагностики
+    mode() { return secure() ? 'secure' : 'local'; },
 
     onChange(cb) {
       listeners.push(cb);
@@ -152,69 +406,41 @@
       const login = normLogin(loginRaw);
       const err = checkCreds(login, pass);
       if (err) throw new Error(err);
-      const key = dbKey(login);
-      const salt = randomSalt();
-      const hash = await hashPass(pass, salt);
-      const record = { login, salt, hash, best: 0, at: Date.now() };
-
-      let remote = null;
-      try { remote = await fbGet(NS + '/users/' + key); } catch (e) { remote = undefined; }
-      if (remote) throw new Error('Такой логин уже занят');
-      if (remote === null) {
-        // база ответила «пусто» — создаём запись и там
-        await fbPut(NS + '/users/' + key, record).catch(() => {});
-      }
-      const local = readLocal();
-      if (local[key]) throw new Error('Такой логин уже занят');
-      local[key] = record;
-      writeLocal(local);
-
-      saveSession({ login, key, best: 0 });
-      this.submitScore(0);
-      return session;
+      return secure() ? registerSecure(login, pass) : registerLocal(login, pass);
     },
 
     async login(loginRaw, pass) {
       const login = normLogin(loginRaw);
       if (!login || !pass) throw new Error('Введи логин и пароль');
-      const key = dbKey(login);
-      let record = null;
-      try { record = await fbGet(NS + '/users/' + key); } catch (e) { record = undefined; }
-
-      if (!record) {
-        const local = readLocal();
-        record = local[key] || null;
-      }
-      if (!record) throw new Error('Аккаунт не найден');
-      const hash = await hashPass(pass, record.salt);
-      if (hash !== record.hash) throw new Error('Неверный пароль');
-
-      const local = readLocal();
-      local[key] = Object.assign({}, record);
-      writeLocal(local);
-
-      saveSession({ login: record.login || login, key, best: record.best || 0 });
-      this.syncBest();
-      return session;
+      return secure() ? loginSecure(login, pass) : loginLocal(login, pass);
     },
 
-    logout() { saveSession(null); },
+    logout() { memPass = null; saveSession(null); },
 
-    // отправить результат: обновляем личный рекорд и общий список
+    // отправить результат: личный рекорд + общий список
     async submitScore(score) {
       if (!session) return null;
       const value = Math.max(0, score | 0);
-      const key = session.key || dbKey(session.login);
       const prev = session.best || 0;
       const best = Math.max(prev, value);
+      if (best === prev && prev > 0) return best;
 
+      if (secure()) {
+        saveSession(Object.assign({}, session, { best }));
+        // строку в таблице обновляем при каждом матче, а не только при рекорде:
+        // иначе новый игрок в таблицу вообще не попадал
+        await secureWrite(NS2 + '/board/' + session.uid, { name: session.login, best, at: Date.now() });
+        if (best > prev) await secureWrite(NS2 + '/users/' + session.uid + '/best', best);
+        return best;
+      }
+
+      const key = session.key || dbKey(session.login);
       const local = readLocal();
       const rec = local[key] || { login: session.login, salt: '', hash: '', best: 0 };
       if (best > (rec.best || 0)) { rec.best = best; local[key] = rec; writeLocal(local); }
       saveSession({ login: session.login, key, best });
 
       if (best > prev) {
-        // рекорд вырос — обновляем общий список (база может быть недоступна, не страшно)
         await fbPut(NS + '/board/' + key, { name: session.login, best, at: Date.now() }).catch(() => {});
         await fbPut(NS + '/users/' + key + '/best', best).catch(() => {});
       }
@@ -224,35 +450,46 @@
     async syncBest() {
       if (!session) return;
       try {
-        const rec = await fbGet(NS + '/users/' + session.key);
+        const path = secure() ? NS2 + '/users/' + session.uid : NS + '/users/' + session.key;
+        const rec = await fbGet(path, secure() ? session.token : null);
         if (rec && typeof rec.best === 'number' && rec.best > (session.best || 0)) {
           saveSession(Object.assign({}, session, { best: rec.best }));
         }
       } catch (e) {}
     },
 
-    // таблица лидеров: сначала пробуем базу, потом локальные записи
+    // таблица лидеров: новые записи + старые (чтобы рекорды не пропали)
     async top(limit = 12) {
-      let rows = null;
-      try {
-        const data = await fbGet(NS + '/board');
-        if (data && typeof data === 'object') {
-          rows = Object.keys(data).map((k) => ({
-            name: (data[k] && data[k].name) || k,
-            best: (data[k] && data[k].best) | 0,
-          }));
-        }
-      } catch (e) { rows = null; }
-      if (!rows) {
+      const rows = [];
+      const collect = (data, tag) => {
+        if (!data || typeof data !== 'object') return;
+        Object.keys(data).forEach((k) => {
+          const r = data[k];
+          if (!r || typeof r !== 'object') return;
+          rows.push({ name: r.name || r.login || k, best: r.best | 0, tag });
+        });
+      };
+      const [fresh, legacy] = await Promise.all([
+        fbGet(NS2 + '/board').catch(() => null),
+        fbGet(NS + '/board').catch(() => null),
+      ]);
+      collect(fresh, 'new');
+      collect(legacy, 'old');
+      let out = rows;
+      if (!out.length) {
         const local = readLocal();
-        rows = Object.keys(local).map((k) => ({
-          name: local[k].login || k,
-          best: local[k].best | 0,
-          local: true,
-        }));
+        out = Object.keys(local).map((k) => ({ name: local[k].login || k, best: local[k].best | 0 }));
       }
-      rows = rows.filter((r) => r.best > 0).sort((a, b) => b.best - a.best).slice(0, limit);
-      return rows;
+      // один и тот же игрок мог остаться и в старой таблице — берём лучший результат
+      const byName = new Map();
+      out.forEach((r) => {
+        const prev = byName.get(r.name);
+        if (!prev || r.best > prev.best) byName.set(r.name, r);
+      });
+      return Array.from(byName.values())
+        .filter((r) => r.best > 0)
+        .sort((a, b) => b.best - a.best)
+        .slice(0, limit);
     },
   };
 

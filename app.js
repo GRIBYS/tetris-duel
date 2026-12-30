@@ -1,8 +1,22 @@
+// Ловим ошибки страницы: без этого сбой на телефоне выглядит просто как
+// «соперник ничего не присылает» и причину не видно.
+window.__tdErrors = window.__tdErrors || [];
+window.addEventListener('error', (e) => {
+  try {
+    const t = (e && e.message ? e.message : 'error') + (e && e.filename ? ' @' + String(e.filename).split('/').pop() + ':' + e.lineno : '');
+    window.__tdErrors.push(String(t).slice(0, 90));
+    if (window.__tdErrors.length > 5) window.__tdErrors.shift();
+  } catch (err) {}
+});
+window.addEventListener('unhandledrejection', (e) => {
+  try { window.__tdErrors.push('promise: ' + String((e.reason && e.reason.message) || e.reason).slice(0, 70)); } catch (err) {}
+});
+
 /* ================= Tetris Duel 1v1 — client ================= */
 (() => {
   'use strict';
 
-  window.__appBuild = 'v2.6.3';
+  window.__appBuild = 'v3.0.0';
 
   const COLS = 10, ROWS = 20;
   // Времени в матче нет: он идёт до первого переполненного стакана.
@@ -588,7 +602,7 @@
     oppLines: $('oppLines'), oppLevel: $('oppLevel'), oppBurn: $('oppBurn'),
     myTrt: $('myTrt'), oppTrt: $('oppTrt'),
     youPanel: document.querySelector('.panel-you'), oppPanel: document.querySelector('.panel-opp'),
-    leaveBtn: $('leaveBtn'), matchStatus: $('matchStatus'),
+    leaveBtn: $('leaveBtn'), surrenderBtn: $('surrenderBtn'), matchStatus: $('matchStatus'),
     // result
     resultTitle: $('resultTitle'), resultReason: $('resultReason'),
     resYouName: $('resYouName'), resOppName: $('resOppName'),
@@ -664,9 +678,15 @@
     el.classList.toggle('on', !!text);
   }
 
+  function syncSurrenderVisible() {
+    if (!els.surrenderBtn) return;
+    els.surrenderBtn.hidden = !(state.mode === 'online' && state.running);
+  }
+
   function showScreen(name) {
     Object.values(els.screens).forEach(s => s.classList.remove('active'));
     els.screens[name].classList.add('active');
+    try { syncSurrenderVisible(); } catch (e) {}
   }
 
   function safeName() {
@@ -1007,6 +1027,7 @@
     state.rafId = requestAnimationFrame(loop);
     startNetPump();
     Sound.init();
+    try { syncSurrenderVisible(); } catch (e) {}
   }
 
   function stopLoop() {
@@ -1069,6 +1090,7 @@
   }
 
   function showResult({ winnerId, reason, myScore, oppScore, myLines, oppLines }) {
+    state.netStatusText = '';   // «Матч идёт» не должно висеть в диагностике после игры
     state.resultShown = true;
     setStatus('');
     state.running = false;
@@ -1087,6 +1109,7 @@
       score: 'ОБА СТАКАНА ЗАКРЫТЫ · СРАВНИВАЕМ ОЧКИ',
       topout: 'Стакан переполнен.',
       leave: 'Соперник покинул матч.',
+      surrender: 'ВЫ СДАЛИСЬ',
       disconnect: 'Соперник отключился.',
       bot: 'Матч завершён.',
     };
@@ -1215,9 +1238,8 @@
   });
 
   socket.on('netStatus', (data) => {
-    if (!data || !data.text) return;
-    const el = $('netStatus');
-    if (el) el.textContent = data.text;
+    /* технические строки в интерфейсе не показываем — только в панели диагностики */
+    if (data && data.text) state.netStatusText = data.text;
   });
 
   socket.on('brokerInfo', () => {
@@ -1236,17 +1258,19 @@
 
   socket.on('queueSize', (data) => {
     if (state.pendingRoom || !state.mode) return;
+    // соперник уже найден — не перебиваем строку «СОПЕРНИК: …» очередью
+    if (state.roomId) return;
     if (!els.screens.waiting.classList.contains('active')) return;
     const n = (data && data.count) || 0;
     if (n > 0) {
-      els.waitingText.textContent = 'В очереди ещё ' + n + ' игрок(а). Сейчас сведём вас в матч.';
+      els.waitingText.textContent = 'В ОЧЕРЕДИ ЕЩЁ ' + n;
     } else {
-      els.waitingText.textContent = 'Пока в очереди никого нет. Открой вторую вкладку для проверки или создай комнату по коду и позови друга.';
+      els.waitingText.textContent = 'ЖДЁМ СОПЕРНИКА';
     }
   });
 
   socket.on('codeWaiting', (data) => {
-    els.waitingText.innerHTML = 'Комната <b>' + String(data.code).toUpperCase() + '</b> создана. Отправь код другу — пусть введёт его в поле «Играть с другом по коду» и нажмёт «Войти».';
+    els.waitingText.innerHTML = 'КОМНАТА <b>' + String(data.code).toUpperCase() + '</b>';
   });
 
   socket.on('codeError', (data) => {
@@ -1262,8 +1286,9 @@
   });
 
   socket.on('waiting', () => {
+    if (state.roomId) return;          // уже нашли соперника — не сбрасываем текст
     showScreen('waiting');
-    els.waitingText.textContent = 'Ты в очереди. Как только кто-то зайдёт — матч начнётся.';
+    els.waitingText.textContent = 'ЖДЁМ СОПЕРНИКА';
   });
 
   socket.on('queueCancelled', () => {
@@ -1276,7 +1301,7 @@
     state.myName = data.yourName;
     socket.emit('joinRoom', { roomId: data.roomId });
     showScreen('waiting');
-    els.waitingText.textContent = `Соперник найден: ${data.opponentName}. Приготовься!`;
+    els.waitingText.textContent = 'СОПЕРНИК: ' + data.opponentName;
   });
 
   socket.on('gameStart', (data) => {
@@ -1359,18 +1384,22 @@
     state.mode = 'online';
     state.myName = name;
     showScreen('waiting');
-    els.waitingText.textContent = 'Ты в очереди. Как только кто-то зайдёт — матч начнётся.';
+    els.waitingText.textContent = 'ЖДЁМ СОПЕРНИКА';
     // Встаём в очередь сразу, даже если брокеры ещё не подключились:
     // знакомство дублируется резервным каналом (textdb.online), так что поиск
     // работает и при полностью недоступных MQTT-брокерах.
     state.pendingSearch = true;
-    setBanner('Ищем соперника…');
+    try {
+      const n = socket.getStats && socket.getStats().tabsOther;
+      if (n > 0) setBanner('Игра открыта ещё в ' + n + ' окне(ах) этого браузера — закройте лишние, иначе поиск может найти их вместо соперника.');
+    } catch (e) {}
     if (socket.connect) socket.connect();
     state.pendingSearch = false;
     socket.emit('findMatch', { name });
   });
 
   els.cancelQueueBtn.addEventListener('click', () => {
+    setBanner('');
     state.pendingSearch = false;
     state.pendingRoom = null;
     socket.emit('cancelQueue');
@@ -1395,7 +1424,7 @@
     state.mode = 'online';
     els.codeInput.value = code;
     showScreen('waiting');
-    els.waitingText.innerHTML = 'Комната <b>' + code + '</b> создана. Отправь код другу — пусть введёт его в поле «Играть с другом по коду» и нажмёт «Войти».';
+    els.waitingText.innerHTML = 'КОМНАТА <b>' + code + '</b>';
     // Комнату создаём сразу, даже если брокеры ещё не подключились: знакомство
     // дублируется резервными каналами (Firebase / textdb), они работают и без MQTT.
     if (socket.connect) socket.connect();
@@ -1415,7 +1444,7 @@
     state.myName = name;
     state.mode = 'online';
     showScreen('waiting');
-    els.waitingText.textContent = 'Подключаемся к комнате ' + code + '…';
+    els.waitingText.innerHTML = 'КОМНАТА <b>' + code + '</b>';
     if (socket.connect) socket.connect();
     if (!socket.connected) setBanner('Подключаемся к комнате…');
     socket.emit('joinCode', { code: code, name: name });
@@ -1427,7 +1456,15 @@
     startMatch({ mode: 'bot', duration: MATCH_DURATION_DEFAULT, oppName: 'Бот-Тетрис', myName: name });
   });
 
+  if (els.surrenderBtn) els.surrenderBtn.addEventListener('click', () => {
+    if (state.mode !== 'online' || !state.running) return;
+    // сдаёмся: матч проигран, соперник получает победу и не выкидывается из игры
+    socket.emit('surrender');
+  });
+
   els.leaveBtn.addEventListener('click', () => {
+    // выход из идущего матча = автоматическое поражение
+    if (state.mode === 'online' && state.running) Stats.addLoss();
     if (state.mode === 'online') {
       socket.emit('leaveRoom');
       state.roomId = null;
@@ -1710,11 +1747,13 @@
       const st = socket.getStats ? socket.getStats() : null;
       const g = state.myGame;
       const lines = [
-        'сборка: ' + ver.textContent,
+        'сборка: ' + (ver.dataset.ver || ver.textContent),
         'транспорт: ' + (socket.transport || 'none'),
         'я: ' + String(socket.id || '—').slice(0, 10),
         'комната: ' + (state.roomId || '—'),
         'режим: ' + (state.mode || '—') + (state.running ? ' (идёт матч)' : ''),
+        'аккаунты: ' + (window.TDAuth && window.TDAuth.mode ? window.TDAuth.mode() : '—'),
+        'сеть: ' + (state.netStatusText || '—'),
       ];
       if (state.buildProblem) lines.push('ВНИМАНИЕ: ' + state.buildProblem);
       if (st) {
@@ -1725,6 +1764,11 @@
         lines.push('каналов до брокеров: ' + st.brokers + ' · данные: ' + dataVia);
         if (st.brokerList) lines.push('брокеры: ' + st.brokerList);
         if (st.signal) lines.push('знакомство: ' + st.signal);
+        if (typeof st.recoveries === 'number') lines.push('переподключений: ' + st.recoveries);
+        lines.push('сборка соперника: ' + (st.oppVer ? 'v' + String(st.oppVer).replace(/^v+/, '') : 'неизвестна'));
+        lines.push('окон игры в этом браузере: ' + (typeof st.tabsOther === 'number' ? st.tabsOther + ' (кроме этого)' : '—'));
+        lines.push('состояний от меня: ' + (st.stateSends || 0) + ' · от соперника: ' + (st.oppSends >= 0 ? st.oppSends : 'молчит'));
+        if (window.__tdErrors && window.__tdErrors.length) lines.push('ошибки страницы: ' + window.__tdErrors.length + ' · ' + window.__tdErrors[window.__tdErrors.length - 1]);
         lines.push('отправлено: ' + st.sent + ' · получено: ' + st.recv);
         if (typeof st.oppAge === 'number') {
           lines.push('от соперника: ' + (st.oppAge < 0 ? 'ничего не приходило' : st.oppAge + ' мс назад'));
@@ -1792,9 +1836,16 @@
     if (els.authLoggedOut) els.authLoggedOut.hidden = on;
     if (els.authLoggedIn) els.authLoggedIn.hidden = !on;
     if (on) {
+      const nick = String(user.login || '').slice(0, 20);
       if (els.authName) els.authName.textContent = user.login;
       if (els.authBest) els.authBest.textContent = 'РЕКОРД ' + String(user.best || 0).padStart(6, '0');
-      if (els.nameInput && !els.nameInput.value.trim()) els.nameInput.value = user.login.slice(0, 12);
+      // ник = логин: меняется сразу при входе в другой аккаунт и не теряется
+      // после перезагрузки
+      if (nick) {
+        state.myName = nick;
+        if (els.nameInput) els.nameInput.value = nick;
+        try { localStorage.setItem('tetrisDuelName', nick); } catch (e) {}
+      }
     }
   }
 
@@ -1912,4 +1963,33 @@
   }
 
   init();
+})();
+
+// GitHub Pages отдаёт index.html с кешем на 10 минут. Из-за этого на втором
+// устройстве (особенно на телефоне) остаётся старая сборка — и два игрока говорят
+// на разных протоколах: один шлёт данные только по прямому каналу, второй их не видит.
+(function versionWatch() {
+  try {
+    const el = document.querySelector('[data-ver]');
+    const mine = el ? (el.getAttribute('data-ver') || '') : '';
+    const url = new URL(window.location.href);
+    if (!mine || mine === 'dev') return;
+    setTimeout(() => {
+      fetch('ver.txt?r=' + Date.now(), { cache: 'no-store' })
+        .then((r) => (r.ok ? r.text() : ''))
+        .then((t) => {
+          const v = String(t || '').trim();
+          if (v && v !== mine) {
+            // один раз на версию: иначе можно зациклиться
+            let done = '';
+            try { done = sessionStorage.getItem('tdAutoReload') || ''; } catch (e) {}
+            if (done === v) return;
+            try { sessionStorage.setItem('tdAutoReload', v); } catch (e) {}
+            url.searchParams.set('v', v.replace(/[^0-9]/g, '') || '1');
+            window.location.replace(url.toString());
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+  } catch (e) {}
 })();
